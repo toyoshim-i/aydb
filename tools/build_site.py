@@ -52,6 +52,7 @@ BENCHES = [
 COMPARED = ["standard_sql_bench", "sqlite_vs_aydb_bench"]
 
 MERMAID_VERSION = "10.9.1"
+MERMAID_SRI = "sha384-WmdflGW9aGfoBdHc4rRyWzYuAjEmDwMdGdiPNacbwfGKxBW/SO6guzuQ76qjnSlr"
 
 CSS = """
 :root {
@@ -228,8 +229,8 @@ def page(title, body, root, current, extra_head=""):
     ).format(esc(title), CSS, extra_head, nav, body)
 
 
-MERMAID_SCRIPT = """<script type="module">
-import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@%s/dist/mermaid.esm.min.mjs";
+MERMAID_SCRIPT = """<script src="https://cdn.jsdelivr.net/npm/mermaid@%s/dist/mermaid.min.js" integrity="%s" crossorigin="anonymous"></script>
+<script type="module">
 const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
 document.querySelectorAll("pre > code.language-mermaid").forEach((code) => {
   const pre = code.parentElement;
@@ -238,10 +239,10 @@ document.querySelectorAll("pre > code.language-mermaid").forEach((code) => {
   div.textContent = code.textContent;
   pre.replaceWith(div);
 });
-mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
-await mermaid.run({ querySelector: "pre.mermaid" });
+window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "default" });
+await window.mermaid.run({ querySelector: "pre.mermaid" });
 </script>
-""" % MERMAID_VERSION
+""" % (MERMAID_VERSION, MERMAID_SRI)
 
 
 def wrap_tables(fragment):
@@ -346,18 +347,43 @@ class LinkRewriter:
         return self.ATTR.sub(replace, fragment)
 
 
+def _ensure_within_repo(path, repo_root_resolved):
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(repo_root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"path escapes repository root: {path} -> {resolved}") from exc
+    return resolved
+
+
+def _copy_assets_within_repo(assets_dir, dst_dir, repo_root_resolved):
+    _ensure_within_repo(assets_dir, repo_root_resolved)
+    for src in sorted(assets_dir.rglob("*")):
+        _ensure_within_repo(src, repo_root_resolved)
+        rel = src.relative_to(assets_dir)
+        target = dst_dir / rel
+        if src.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+
+
 def build_markdown_pages(repo_root, out, repo_url, branch):
+    repo_root_resolved = repo_root.resolve()
     rewriter = LinkRewriter(repo_root, repo_url, branch)
     doc_pages = []  # (repo_path, title)
 
     sources = [Path("README.md")]
     docs_dir = repo_root / "docs"
-    sources += sorted(
-        p.relative_to(repo_root) for p in docs_dir.rglob("*.md")
-    )
+    for p in sorted(docs_dir.rglob("*.md")):
+        _ensure_within_repo(p, repo_root_resolved)
+        sources.append(p.relative_to(repo_root))
     for rel in sources:
+        full_src = repo_root / rel
+        _ensure_within_repo(full_src, repo_root_resolved)
         repo_path = rel.as_posix()
-        text = (repo_root / rel).read_text(encoding="utf-8")
+        text = full_src.read_text(encoding="utf-8")
         title = first_heading(text, rel.stem)
         body = render_markdown(text)
         body = rewriter.rewrite(body, repo_path)
@@ -381,7 +407,7 @@ def build_markdown_pages(repo_root, out, repo_url, branch):
     # Copy figures referenced by the documents.
     assets = docs_dir / "assets"
     if assets.is_dir():
-        shutil.copytree(assets, out / "docs" / "assets", dirs_exist_ok=True)
+        _copy_assets_within_repo(assets, out / "docs" / "assets", repo_root_resolved)
 
     listing = "<h1>Documentation</h1>\n<ul>\n"
     for site_path, title in doc_pages:

@@ -258,6 +258,21 @@ class TestBuildSite(unittest.TestCase):
                     "--out", str(root),
                 ])
 
+    def test_mermaid_script_has_sri_and_strict_security(self):
+        self.assertIn('integrity="sha384-', build_site.MERMAID_SCRIPT)
+        self.assertIn('crossorigin="anonymous"', build_site.MERMAID_SCRIPT)
+        self.assertIn('securityLevel: "strict"', build_site.MERMAID_SCRIPT)
+
+    def test_ensure_within_repo_rejects_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            outside = root / "secret.txt"
+            outside.write_text("secret", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_site._ensure_within_repo(outside, repo.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

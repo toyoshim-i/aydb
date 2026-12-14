@@ -126,6 +126,8 @@ aydb/
 │   ├── phase1/                               # Phase 1: Storage Engine textbook (Chapters 1.0 - 1.5)
 │   ├── phase2/                               # Phase 2: SQLite VTab & Benchmarks (Chapters 2.0 - 2.3)
 │   └── reference/                            # API boundaries & method/config reference
+├── formal/
+│   └── lean/                                 # Lean 4 state-machine proofs, axiom checks & trace oracle
 ├── tools/
 │   ├── build_site.py                         # GitHub Pages Site & Chart Generator
 │   └── test_build_site.py                    # Unit tests for site & chart generator

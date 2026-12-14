@@ -30,7 +30,7 @@ Rust `pub` visibility currently exposes more than the intended application subse
 | `CompactionJob`, `CompactionOutput`, `prepare_compaction`, `install_compaction` | Custom maintenance schedulers; consume the documented prepare/run/install protocol |
 | `PlatformFs`, `PlatformFile` | Custom filesystem backends and fault-injection implementations |
 | `blob`, `cache`, `index`, `lru`, `memtable`, `meta`, `wal`, `util` internals | Engine development, format analysis, and benchmarks; visibility alone is not a recommendation to manipulate persisted structures |
-| `vtab::ffi`, row codec internals, module callbacks | SQLite FFI and adapter implementation; `SqlValue` is the application-facing exception in the codec module |
+| `vtab` row codec internals | SQLite adapter implementation (`vtab::ffi` and module callbacks are already crate-private); `SqlValue` is the application-facing exception in `vtab::row_codec` |
 
 The methods above remain callable where currently public. They are separated here to prevent accidental dependence on implementation protocols. Enforcing these boundaries with visibility changes, re-exports, or facade modules is follow-up code work and must preserve existing callers or document migration.
 
