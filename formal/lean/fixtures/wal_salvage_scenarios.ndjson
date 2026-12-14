@@ -1,0 +1,8 @@
+{"kind":"header","schema":1,"fsm":"wal_salvage"}
+{"kind":"init","names":[[1,"t1"],[2,"t2"],[3,"t3"]]}
+{"kind":"step","seq":0,"tx_lsn":10,"records":[{"tag":"Primary","table_id":1},{"tag":"Primary","table_id":2}],"remaining_names":[[1,"t1"],[2,"t2"],[3,"t3"]],"emitted":[{"lsn":10,"table_id":1,"table_name":"t1"},{"lsn":10,"table_id":2,"table_name":"t2"}]}
+{"kind":"step","seq":1,"tx_lsn":11,"records":[{"tag":"Primary","table_id":1},{"tag":"Catalog","name":"t1","put_tid":null}],"remaining_names":[[2,"t2"],[3,"t3"]],"emitted":[]}
+{"kind":"step","seq":2,"tx_lsn":12,"records":[{"tag":"Primary","table_id":1}],"remaining_names":[[2,"t2"],[3,"t3"]],"emitted":[]}
+{"kind":"step","seq":3,"tx_lsn":13,"records":[{"tag":"Catalog","name":"t2_new","put_tid":2}],"remaining_names":[[3,"t3"]],"emitted":[]}
+{"kind":"step","seq":4,"tx_lsn":14,"records":[{"tag":"Primary","table_id":3},{"tag":"BlobBad"}],"remaining_names":[[3,"t3"]],"emitted":[]}
+{"kind":"step","seq":5,"tx_lsn":15,"records":[{"tag":"Primary","table_id":3}],"remaining_names":[[3,"t3"]],"emitted":[{"lsn":15,"table_id":3,"table_name":"t3"}]}

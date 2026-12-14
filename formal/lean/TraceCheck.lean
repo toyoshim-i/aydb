@@ -572,6 +572,126 @@ private def verifyUniqueProtocolLines :
                   verifyUniqueProtocolLines rest (seqIdx + 1) (some actualSys)
       | other => .error s!"unique_protocol seq {seqIdx}: unexpected kind `{other}`"
 
+private def decodeFraming (j : Json) : Except String Framing := do
+  match ← asStr j with
+  | "None" => .ok .none
+  | "Begin" => .ok .begin
+  | "Continue" => .ok .cont
+  | "Commit" => .ok .commit
+  | other => .error s!"unknown Framing `{other}`"
+
+private def decodeFoundBatch (j : Json) : Except String FoundBatch := do
+  let lsn ← reqNat j "lsn"
+  let prevLsn ← reqNat j "prev_lsn"
+  let inPrefix ← reqBool j "in_prefix"
+  let blobsValid ← reqBool j "blobs_valid"
+  let framing ← reqField j "framing" >>= decodeFraming
+  let hasUserRecords ← reqBool j "has_user_records"
+  return { lsn, prevLsn, inPrefix, blobsValid, framing, hasUserRecords }
+
+private def verifyWalChainCases : List String → Nat → Except String Nat
+  | [], count =>
+      if count == 0 then
+        .error "wal_chain trace contains zero cases"
+      else
+        .ok count
+  | line :: rest, idx => do
+      let j ← parseJson line
+      let kind ← reqStr j "kind"
+      if kind != "case" then
+        .error s!"wal_chain seq {idx}: expected kind=\"case\", got `{kind}`"
+      else
+        let seq ← reqNat j "seq"
+        if seq != idx then
+          .error s!"wal_chain seq mismatch: expected {idx}, got {seq}"
+        else
+          let cp ← reqNat j "checkpoint_lsn"
+          let rawChain ← reqField j "chain" >>= asArr
+          let chain ← decodeList decodeFoundBatch rawChain
+          let expectedValid ← reqNat j "valid"
+          let expectedCut ← reqField j "cut" >>= decodeCut
+          let rawComplete ← reqField j "complete_lsns" >>= asArr
+          let expectedComplete ← decodeList asNat rawComplete
+          let actualWalk := AydbFormal.WalRecovery.walkChain chain cp
+          let actualComplete :=
+            (AydbFormal.WalRecovery.completeTransactions (chain.take actualWalk.valid)).map
+              (fun b => b.lsn)
+          if actualWalk.valid != expectedValid then
+            .error s!"wal_chain seq {seq}: valid mismatch: expected {expectedValid}, got {actualWalk.valid}"
+          else if actualWalk.cut != expectedCut then
+            .error s!"wal_chain seq {seq}: cut mismatch: expected {reprStr expectedCut}, got {reprStr actualWalk.cut}"
+          else if actualComplete != expectedComplete then
+            .error s!"wal_chain seq {seq}: complete_lsns mismatch: expected {reprStr expectedComplete}, got {reprStr actualComplete}"
+          else
+            verifyWalChainCases rest (idx + 1)
+
+private def decodeNameEntry (j : Json) : Except String (Nat × String) := do
+  let xs ← asArr j
+  match xs with
+  | [a, b] =>
+      let tid ← asNat a
+      let name ← asStr b
+      .ok (tid, name)
+  | _ => .error "expected 2-element [tid, name] array for catalog name entry"
+
+private def decodeSalvageRecord (j : Json) : Except String SalvageRecord := do
+  let tag ← reqStr j "tag"
+  match tag with
+  | "Catalog" =>
+      let name ← reqStr j "name"
+      let putTid ← optNat j "put_tid"
+      .ok (.catalog name putTid)
+  | "Primary" =>
+      let tableId ← reqNat j "table_id"
+      .ok (.primary tableId)
+  | "BlobBad" => .ok .blobBad
+  | other => .error s!"unknown SalvageRecord tag `{other}`"
+
+private def decodeEmittedSalvagedOp (j : Json) : Except String EmittedSalvagedOp := do
+  let lsn ← reqNat j "lsn"
+  let tableId ← reqNat j "table_id"
+  let tableName ← reqStr j "table_name"
+  return { lsn, tableId, tableName }
+
+private def verifyWalSalvageLines :
+    List String → Nat → Option (List (Nat × String)) → Except String Nat
+  | [], stepCount, _ =>
+      if stepCount == 0 then
+        .error "wal_salvage trace contains zero steps"
+      else
+        .ok stepCount
+  | line :: rest, seqIdx, namesOpt => do
+      let j ← parseJson line
+      match ← reqStr j "kind" with
+      | "init" =>
+          let rawNames ← reqField j "names" >>= asArr
+          let names ← decodeList decodeNameEntry rawNames
+          verifyWalSalvageLines rest seqIdx (some names)
+      | "step" =>
+          match namesOpt with
+          | none => .error s!"wal_salvage step {seqIdx}: missing prior `init` record"
+          | some curNames =>
+              let seq ← reqNat j "seq"
+              if seq != seqIdx then
+                .error s!"wal_salvage seq mismatch: expected {seqIdx}, got {seq}"
+              else
+                let txLsn ← reqNat j "tx_lsn"
+                let rawRecs ← reqField j "records" >>= asArr
+                let recs ← decodeList decodeSalvageRecord rawRecs
+                let rawRem ← reqField j "remaining_names" >>= asArr
+                let expectedRem ← decodeList decodeNameEntry rawRem
+                let rawEmitted ← reqField j "emitted" >>= asArr
+                let expectedEmitted ← decodeList decodeEmittedSalvagedOp rawEmitted
+                let (actualRem, actualEmitted) :=
+                  AydbFormal.WalRecovery.processTxRecords txLsn recs curNames [] false
+                if actualRem != expectedRem then
+                  .error s!"wal_salvage seq {seq}: remaining_names mismatch: expected {reprStr expectedRem}, got {reprStr actualRem}"
+                else if actualEmitted != expectedEmitted then
+                  .error s!"wal_salvage seq {seq}: emitted mismatch: expected {reprStr expectedEmitted}, got {reprStr actualEmitted}"
+                else
+                  verifyWalSalvageLines rest (seqIdx + 1) (some actualRem)
+      | other => .error s!"wal_salvage seq {seqIdx}: unexpected kind `{other}`"
+
 private def verifyTraceContents (contents : String) : Except String (String × Nat) := do
   let lines := filterNonBlank (contents.splitOn "\n")
   match lines with
@@ -596,6 +716,12 @@ private def verifyTraceContents (contents : String) : Except String (String × N
               .ok (fsm, n)
           | "wal_judge" =>
               let n ← verifyWalJudgeCases body 0
+              .ok (fsm, n)
+          | "wal_chain" =>
+              let n ← verifyWalChainCases body 0
+              .ok (fsm, n)
+          | "wal_salvage" =>
+              let n ← verifyWalSalvageLines body 0 none
               .ok (fsm, n)
           | "unique_protocol" =>
               let n ← verifyUniqueProtocolLines body 0 none

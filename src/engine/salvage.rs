@@ -255,3 +255,274 @@ pub(super) fn salvage<F: PlatformFile>(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::fmt::Write as _;
+
+    fn cat_key(name: &str) -> Vec<u8> {
+        let mut k = CATALOG_PREFIX.to_vec();
+        k.extend_from_slice(name.as_bytes());
+        k
+    }
+
+    fn primary_key(tid: u16, pk: &[u8]) -> Vec<u8> {
+        let mut k = Vec::with_capacity(3 + pk.len());
+        k.extend_from_slice(&tid.to_be_bytes());
+        k.push(NS_PRIMARY_ROW);
+        k.extend_from_slice(pk);
+        k
+    }
+
+    #[test]
+    fn export_formal_traces_wal_salvage() {
+        let prefix_batches = vec![WalBatch {
+            lsn: 1,
+            prev_lsn: 0,
+            durable_lsn: 1,
+            records: vec![
+                WalRecord::PutInline {
+                    key: cat_key("t1"),
+                    value: 1u16.to_be_bytes().to_vec(),
+                },
+                WalRecord::PutInline {
+                    key: cat_key("t2"),
+                    value: 2u16.to_be_bytes().to_vec(),
+                },
+                WalRecord::PutInline {
+                    key: cat_key("t3"),
+                    value: 3u16.to_be_bytes().to_vec(),
+                },
+            ],
+        }];
+
+        let bad_blob_ptr = BlobPtr {
+            kind: BlobKind::Standard,
+            table_id: 3,
+            seg_id: 99,
+            offset: 0,
+            len: 64,
+            crc32c: 0,
+        };
+
+        // Sequence of discarded transactions exercised against live `salvage()`.
+        let steps: Vec<(u64, Vec<(&str, WalRecord)>)> = vec![
+            // 0: intact primary ops on known tables t1, t2
+            (
+                10,
+                vec![
+                    (
+                        r#"{"tag":"Primary","table_id":1}"#,
+                        WalRecord::PutInline {
+                            key: primary_key(1, b"k1"),
+                            value: b"v1".to_vec(),
+                        },
+                    ),
+                    (
+                        r#"{"tag":"Primary","table_id":2}"#,
+                        WalRecord::Delete {
+                            key: primary_key(2, b"k2"),
+                        },
+                    ),
+                ],
+            ),
+            // 1: catalog delete of t1 taints t1 and drops the whole transaction
+            (
+                11,
+                vec![
+                    (
+                        r#"{"tag":"Primary","table_id":1}"#,
+                        WalRecord::PutInline {
+                            key: primary_key(1, b"k1b"),
+                            value: b"v1b".to_vec(),
+                        },
+                    ),
+                    (
+                        r#"{"tag":"Catalog","name":"t1","put_tid":null}"#,
+                        WalRecord::Delete { key: cat_key("t1") },
+                    ),
+                ],
+            ),
+            // 2: subsequent primary op on tainted tid 1 is dropped
+            (
+                12,
+                vec![(
+                    r#"{"tag":"Primary","table_id":1}"#,
+                    WalRecord::PutInline {
+                        key: primary_key(1, b"k1c"),
+                        value: b"v1c".to_vec(),
+                    },
+                )],
+            ),
+            // 3: catalog put reusing tid 2 under a new name taints tid 2
+            (
+                13,
+                vec![(
+                    r#"{"tag":"Catalog","name":"t2_new","put_tid":2}"#,
+                    WalRecord::PutInline {
+                        key: cat_key("t2_new"),
+                        value: 2u16.to_be_bytes().to_vec(),
+                    },
+                )],
+            ),
+            // 4: unverifiable blob drops the transaction without tainting tid 3
+            (
+                14,
+                vec![
+                    (
+                        r#"{"tag":"Primary","table_id":3}"#,
+                        WalRecord::PutInline {
+                            key: primary_key(3, b"k3a"),
+                            value: b"v3a".to_vec(),
+                        },
+                    ),
+                    (
+                        r#"{"tag":"BlobBad"}"#,
+                        WalRecord::PutBlobPtr {
+                            key: primary_key(3, b"k3b"),
+                            blob_ptr: bad_blob_ptr,
+                        },
+                    ),
+                ],
+            ),
+            // 5: tid 3 remains untainted and is salvaged cleanly
+            (
+                15,
+                vec![(
+                    r#"{"tag":"Primary","table_id":3}"#,
+                    WalRecord::PutInline {
+                        key: primary_key(3, b"k3c"),
+                        value: b"v3c".to_vec(),
+                    },
+                )],
+            ),
+        ];
+
+        // Run live `salvage()` over all discarded transactions together to assert end-to-end match.
+        let all_discarded: Vec<DiscardedTx> = steps
+            .iter()
+            .map(|(lsn, recs)| DiscardedTx {
+                lsn: *lsn,
+                records: recs.iter().map(|(_, r)| r.clone()).collect(),
+            })
+            .collect();
+        let full_res = salvage::<crate::pal::OsFile>(
+            &[],
+            &prefix_batches,
+            &[],
+            all_discarded,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(full_res.txs.len(), 2);
+        assert_eq!(full_res.txs[0].lsn, 10);
+        assert_eq!(full_res.txs[1].lsn, 15);
+
+        let mut names = catalog_names::<crate::pal::OsFile>(&[], &prefix_batches).unwrap();
+        let fmt_names = |m: &HashMap<u16, String>| -> String {
+            let mut pairs: Vec<(u16, &String)> = m.iter().map(|(&k, v)| (k, v)).collect();
+            pairs.sort_by_key(|(k, _)| *k);
+            pairs
+                .into_iter()
+                .map(|(k, v)| format!("[{k},\"{v}\"]"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+
+        let mut out = String::from("{\"kind\":\"header\",\"schema\":1,\"fsm\":\"wal_salvage\"}\n");
+        writeln!(
+            out,
+            "{{\"kind\":\"init\",\"names\":[{}]}}",
+            fmt_names(&names)
+        )
+        .unwrap();
+
+        for (seq, (lsn, recs)) in steps.iter().enumerate() {
+            // Re-run `salvage()` on this single tx starting from the current catalog state.
+            let cur_prefix = vec![WalBatch {
+                lsn: 1,
+                prev_lsn: 0,
+                durable_lsn: 1,
+                records: names
+                    .iter()
+                    .map(|(&tid, name)| WalRecord::PutInline {
+                        key: cat_key(name),
+                        value: tid.to_be_bytes().to_vec(),
+                    })
+                    .collect(),
+            }];
+            let step_res = salvage::<crate::pal::OsFile>(
+                &[],
+                &cur_prefix,
+                &[],
+                vec![DiscardedTx {
+                    lsn: *lsn,
+                    records: recs.iter().map(|(_, r)| r.clone()).collect(),
+                }],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+
+            // Advance `names` with the exact same `taint_catalog_names` helper used by `salvage()`.
+            for (_, r) in recs {
+                match r {
+                    WalRecord::PutInline { key, value } if key.starts_with(&CATALOG_PREFIX) => {
+                        taint_catalog_names(key, Some(value), &mut names);
+                    }
+                    WalRecord::Delete { key } if key.starts_with(&CATALOG_PREFIX) => {
+                        taint_catalog_names(key, None, &mut names);
+                    }
+                    _ => {}
+                }
+            }
+
+            let emitted_json: Vec<String> = step_res
+                .txs
+                .iter()
+                .flat_map(|tx| {
+                    tx.ops.iter().map(move |op| {
+                        let tname = match op {
+                            SalvagedOp::Put { table, .. } | SalvagedOp::Delete { table, .. } => {
+                                table.as_str()
+                            }
+                        };
+                        let tid = match tname {
+                            "t1" => 1,
+                            "t2" => 2,
+                            "t3" => 3,
+                            other => panic!("unexpected salvaged table {other}"),
+                        };
+                        format!(
+                            "{{\"lsn\":{},\"table_id\":{tid},\"table_name\":\"{tname}\"}}",
+                            tx.lsn
+                        )
+                    })
+                })
+                .collect();
+            let rec_json: Vec<&str> = recs.iter().map(|(j, _)| *j).collect();
+
+            writeln!(
+                out,
+                "{{\"kind\":\"step\",\"seq\":{seq},\"tx_lsn\":{lsn},\"records\":[{}],\"remaining_names\":[{}],\"emitted\":[{}]}}",
+                rec_json.join(","),
+                fmt_names(&names),
+                emitted_json.join(",")
+            )
+            .unwrap();
+        }
+
+        if let Some(dir) = std::env::var_os("AYDB_EXPORT_TRACES_DIR") {
+            if !dir.is_empty() {
+                let dir_path = std::path::Path::new(&dir);
+                std::fs::create_dir_all(dir_path).expect("create AYDB_EXPORT_TRACES_DIR");
+                std::fs::write(dir_path.join("wal_salvage_scenarios.ndjson"), &out)
+                    .expect("write wal_salvage_scenarios.ndjson");
+            }
+        }
+    }
+}

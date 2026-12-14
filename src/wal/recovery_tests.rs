@@ -1123,3 +1123,210 @@ fn export_formal_traces_wal_judge() {
         }
     }
 }
+
+#[test]
+fn export_formal_traces_wal_chain() {
+    use super::recovery::{Found, complete_transactions, walk_chain};
+    use core::fmt::Write as _;
+
+    #[derive(Clone, Copy)]
+    enum SpecFrame {
+        None,
+        Begin,
+        Continue,
+        Commit,
+    }
+    impl SpecFrame {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::None => "None",
+                Self::Begin => "Begin",
+                Self::Continue => "Continue",
+                Self::Commit => "Commit",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct BatchSpec {
+        lsn: u64,
+        prev_lsn: u64,
+        in_prefix: bool,
+        blobs_valid: bool,
+        framing: SpecFrame,
+    }
+
+    let make_found = |s: BatchSpec| -> Found {
+        let mut records = Vec::new();
+        match s.framing {
+            SpecFrame::None => {}
+            SpecFrame::Begin => records.push(WalRecord::TxBegin),
+            SpecFrame::Continue => records.push(WalRecord::TxContinue),
+            SpecFrame::Commit => records.push(WalRecord::TxCommit),
+        }
+        if s.blobs_valid {
+            records.push(WalRecord::PutInline {
+                key: format!("k{}", s.lsn).into_bytes(),
+                value: b"v".to_vec(),
+            });
+        } else {
+            records.push(WalRecord::PutBlobPtr {
+                key: format!("bad{}", s.lsn).into_bytes(),
+                blob_ptr: BlobPtr {
+                    kind: BlobKind::Standard,
+                    table_id: 0,
+                    seg_id: 1,
+                    offset: 0,
+                    len: 32,
+                    crc32c: 0,
+                },
+            });
+        }
+        Found {
+            batch: WalBatch {
+                lsn: s.lsn,
+                prev_lsn: s.prev_lsn,
+                durable_lsn: 0,
+                records,
+            },
+            stream: super::recovery::Stream::Sync,
+            in_prefix: s.in_prefix,
+        }
+    };
+
+    let b = |lsn, prev_lsn, in_prefix, blobs_valid, framing| BatchSpec {
+        lsn,
+        prev_lsn,
+        in_prefix,
+        blobs_valid,
+        framing,
+    };
+
+    let cases: Vec<(u64, Vec<BatchSpec>)> = vec![
+        // 0: empty chain
+        (10, vec![]),
+        // 1: clean single-batch chain with LSN gap
+        (
+            10,
+            vec![
+                b(11, 10, true, true, SpecFrame::None),
+                b(15, 11, true, true, SpecFrame::None),
+            ],
+        ),
+        // 2: first batch prev_lsn > checkpoint_lsn (missing predecessor named prev_lsn)
+        (10, vec![b(14, 12, true, true, SpecFrame::None)]),
+        // 3: mid-chain link break with prev_lsn between last and lsn
+        (
+            10,
+            vec![
+                b(11, 9, true, true, SpecFrame::None),
+                b(15, 13, true, true, SpecFrame::None),
+            ],
+        ),
+        // 4: self-referencing / backward link (names batch.lsn itself)
+        (
+            10,
+            vec![
+                b(11, 10, true, true, SpecFrame::None),
+                b(12, 12, true, true, SpecFrame::None),
+            ],
+        ),
+        // 5: batch past an unusable sector (PastStop)
+        (
+            10,
+            vec![
+                b(11, 10, true, true, SpecFrame::None),
+                b(12, 11, false, true, SpecFrame::None),
+            ],
+        ),
+        // 6: unverifiable blob cuts chain at that batch
+        (
+            10,
+            vec![
+                b(11, 10, true, true, SpecFrame::None),
+                b(12, 11, true, false, SpecFrame::None),
+                b(13, 12, true, true, SpecFrame::None),
+            ],
+        ),
+        // 7: complete multi-chunk transaction (Begin -> Continue -> Commit)
+        (
+            10,
+            vec![
+                b(11, 10, true, true, SpecFrame::Begin),
+                b(12, 11, true, true, SpecFrame::Continue),
+                b(13, 12, true, true, SpecFrame::Commit),
+            ],
+        ),
+        // 8: interrupted multi-chunk transaction dropped by complete_transactions
+        (
+            10,
+            vec![
+                b(11, 10, true, true, SpecFrame::None),
+                b(12, 11, true, true, SpecFrame::Begin),
+                b(13, 12, true, true, SpecFrame::Continue),
+                b(14, 13, false, true, SpecFrame::Commit),
+            ],
+        ),
+        // 9: stray Continue / Commit without Begin ignored, following standalone kept
+        (
+            10,
+            vec![
+                b(11, 10, true, true, SpecFrame::Continue),
+                b(12, 11, true, true, SpecFrame::Commit),
+                b(13, 12, true, true, SpecFrame::None),
+            ],
+        ),
+    ];
+
+    let mut out = String::from("{\"kind\":\"header\",\"schema\":1,\"fsm\":\"wal_chain\"}\n");
+    for (seq, (cp, specs)) in cases.iter().enumerate() {
+        let found: Vec<Found> = specs.iter().copied().map(make_found).collect();
+        let walk = walk_chain(&found, *cp, |key, _| Ok(!key.starts_with(b"bad"))).unwrap();
+        let prefix: Vec<Found> = found.into_iter().take(walk.valid).collect();
+        let complete = complete_transactions(prefix);
+        let complete_lsns: Vec<String> = complete.iter().map(|f| f.batch.lsn.to_string()).collect();
+
+        let cut_json = match walk.cut {
+            None => String::from("null"),
+            Some(c) => {
+                let kind = match c.kind {
+                    CutKind::Link => "Link",
+                    CutKind::Blob => "Blob",
+                    CutKind::PastStop => "PastStop",
+                };
+                format!("{{\"lsn\":{},\"kind\":\"{kind}\"}}", c.lsn)
+            }
+        };
+        let chain_json: Vec<String> = specs
+            .iter()
+            .map(|s| {
+                format!(
+                    "{{\"lsn\":{},\"prev_lsn\":{},\"in_prefix\":{},\"blobs_valid\":{},\"framing\":\"{}\",\"has_user_records\":true}}",
+                    s.lsn,
+                    s.prev_lsn,
+                    s.in_prefix,
+                    s.blobs_valid,
+                    s.framing.as_str()
+                )
+            })
+            .collect();
+
+        writeln!(
+            out,
+            "{{\"kind\":\"case\",\"seq\":{seq},\"checkpoint_lsn\":{cp},\"chain\":[{}],\"valid\":{},\"cut\":{cut_json},\"complete_lsns\":[{}]}}",
+            chain_json.join(","),
+            walk.valid,
+            complete_lsns.join(",")
+        )
+        .unwrap();
+    }
+
+    if let Some(dir) = std::env::var_os("AYDB_EXPORT_TRACES_DIR") {
+        if !dir.is_empty() {
+            let dir_path = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir_path).expect("create AYDB_EXPORT_TRACES_DIR");
+            std::fs::write(dir_path.join("wal_chain_scenarios.ndjson"), &out)
+                .expect("write wal_chain_scenarios.ndjson");
+        }
+    }
+}
