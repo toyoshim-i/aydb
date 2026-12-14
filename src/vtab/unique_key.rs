@@ -101,7 +101,7 @@ impl UniqueDef {
     pub(crate) fn probes(&self, row: &[u8]) -> io::Result<Vec<UniqueProbe>> {
         let mut out = Vec::with_capacity(self.cols.len());
         for &(col, collation, _) in &self.cols {
-            if col >= 0x7FFF {
+            if col >= super::ddl::MAX_VTAB_COLUMNS {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "too many columns for a UNIQUE index",

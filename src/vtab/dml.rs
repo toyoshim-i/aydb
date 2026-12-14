@@ -96,7 +96,8 @@ fn extract_lossless_rowid(val: SqliteValueRef<'_>) -> Option<i64> {
         SQLITE_INTEGER => Some(val.as_int64()),
         crate::vtab::ffi::SQLITE_FLOAT => f64_to_exact_i64(val.as_double()),
         crate::vtab::ffi::SQLITE_TEXT => {
-            let slice = val.as_text_bytes();
+            // SAFETY: `val` is already SQLITE_TEXT and no other slice from `val` is alive.
+            let slice = unsafe { val.as_text_bytes() };
             if slice.is_empty() {
                 return None;
             }
@@ -671,7 +672,7 @@ fn execute_upsert(
     let num_cols = vtab.col_names.len();
     let (new_pk, row_bytes, mut sec_keys) = match unsafe {
         try_encode_sqlite_values_direct(
-            args[2..].as_ptr() as *mut *mut sqlite3_value,
+            args[2..].as_ptr() as *const *mut sqlite3_value,
             num_cols,
             vtab.pk_col_idx,
             rowid_plan.pk_override,

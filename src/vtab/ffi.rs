@@ -507,40 +507,64 @@ impl<'a> SqliteValueRef<'a> {
 
     #[inline]
     pub(in crate::vtab) fn value_type(self) -> c_int {
+        if self.0.is_null() {
+            return SQLITE_NULL;
+        }
         unsafe { sqlite3_value_type(self.0) }
     }
 
     #[inline]
     pub(in crate::vtab) fn is_null(self) -> bool {
-        self.0.is_null() || self.value_type() == SQLITE_NULL
+        self.value_type() == SQLITE_NULL
     }
 
     #[inline]
     pub(in crate::vtab) fn is_null_or_nan(self) -> bool {
-        if self.0.is_null() {
-            return true;
-        }
         let ty = self.value_type();
         ty == SQLITE_NULL || (ty == SQLITE_FLOAT && self.as_double().is_nan())
     }
 
     #[inline]
     pub(in crate::vtab) fn as_int64(self) -> i64 {
+        if self.0.is_null() {
+            return 0;
+        }
         unsafe { sqlite3_value_int64(self.0) }
     }
 
     #[inline]
     pub(in crate::vtab) fn as_double(self) -> f64 {
+        if self.0.is_null() {
+            return 0.0;
+        }
         unsafe { sqlite3_value_double(self.0) }
     }
 
+    /// Returns the UTF-8 text bytes of this value.
+    ///
+    /// # Safety
+    /// SQLite's `sqlite3_value_text` may mutate the underlying `sqlite3_value` in place and
+    /// invalidate pointers returned by prior conversions on the same value. The caller must
+    /// ensure no other live slice borrowed from this `sqlite3_value` exists when calling this,
+    /// and that no subsequent conversion on the same `sqlite3_value` occurs while the returned
+    /// slice is alive.
     #[inline]
-    pub(in crate::vtab) fn as_text_bytes(self) -> &'a [u8] {
+    pub(in crate::vtab) unsafe fn as_text_bytes(self) -> &'a [u8] {
+        if self.0.is_null() {
+            return &[];
+        }
         unsafe { sqlite_value_text_bytes(self.0) }
     }
 
+    /// Returns the raw BLOB bytes of this value.
+    ///
+    /// # Safety
+    /// Same aliasing and conversion-invalidation contract as [`Self::as_text_bytes`].
     #[inline]
-    pub(in crate::vtab) fn as_blob_bytes(self) -> &'a [u8] {
+    pub(in crate::vtab) unsafe fn as_blob_bytes(self) -> &'a [u8] {
+        if self.0.is_null() {
+            return &[];
+        }
         unsafe { sqlite_value_blob_bytes(self.0) }
     }
 }

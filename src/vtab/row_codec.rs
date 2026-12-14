@@ -588,7 +588,7 @@ pub type DirectEncodedRow = (Vec<u8>, Vec<u8>, Vec<(u16, Vec<u8>)>);
 /// `values` must point to `col_count` valid `*mut sqlite3_value` pointers.
 #[cfg(test)]
 pub(in crate::vtab) unsafe fn encode_sqlite_values_direct(
-    values: *mut *mut sqlite3_value,
+    values: *const *mut sqlite3_value,
     col_count: usize,
     pk_col_idx: usize,
     pk_override: Option<i64>,
@@ -615,7 +615,7 @@ pub(in crate::vtab) unsafe fn encode_sqlite_values_direct(
 /// # Safety
 /// `values` must point to `col_count` valid `*mut sqlite3_value` pointers.
 pub(in crate::vtab) unsafe fn try_encode_sqlite_values_direct(
-    values: *mut *mut sqlite3_value,
+    values: *const *mut sqlite3_value,
     col_count: usize,
     pk_col_idx: usize,
     pk_override: Option<i64>,

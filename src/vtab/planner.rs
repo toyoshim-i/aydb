@@ -664,8 +664,9 @@ fn select_best_index(
     if !vtab.unique_def.is_empty() {
         if let Some((i, col_idx, ob_consumed)) =
             find_best_eq_candidate(vtab, matches_collation, constraints, order_by, |col_idx| {
-                (col_idx < 0x7FFF && vtab.col_unique.get(col_idx) == Some(&true))
-                    .then_some(col_idx as u16)
+                (col_idx < super::ddl::MAX_VTAB_COLUMNS
+                    && vtab.col_unique.get(col_idx) == Some(&true))
+                .then_some(col_idx as u16)
             })
         {
             if vtab.is_unique_index_ready_for_plan() {

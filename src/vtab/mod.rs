@@ -401,3 +401,13 @@ impl AydbVTab {
             .unwrap_or_default()
     }
 }
+
+impl Drop for AydbVTab {
+    fn drop(&mut self) {
+        let base = self.base.get_mut();
+        if !base.zErrMsg.is_null() {
+            unsafe { ffi::sqlite3_free(base.zErrMsg as *mut core::ffi::c_void) };
+            base.zErrMsg = core::ptr::null_mut();
+        }
+    }
+}

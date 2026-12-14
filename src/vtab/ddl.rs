@@ -7,6 +7,12 @@ use crate::engine::{CorruptPolicy, WriteDurability};
 use crate::vtab::ffi::SQLITE_ERROR;
 use crate::vtab::row_codec::{ColCollation, ColumnAffinity};
 
+/// Maximum number of columns supported by a virtual table (`0x7FFF` = 32,767).
+///
+/// Column indices are `0..MAX_VTAB_COLUMNS`, keeping secondary index IDs (`1..0x8000`) and
+/// UNIQUE index IDs (`0x8000 | col_idx`, with `0xFFFF` reserved) disjoint.
+pub(in crate::vtab) const MAX_VTAB_COLUMNS: usize = 0x7FFF;
+
 /// Parsed schema and configuration options from `CREATE VIRTUAL TABLE ... USING aydb(...)`.
 pub(super) struct ParsedVtabDdl {
     pub(super) db_name: String,
@@ -162,6 +168,7 @@ fn column_tokens(input: &str) -> Result<Vec<&str>, c_int> {
                 }
             }
             b')' => return Err(SQLITE_ERROR),
+            b';' => return Err(SQLITE_ERROR),
             b'+' | b'-' => {
                 i += 1;
             }
@@ -170,7 +177,7 @@ fn column_tokens(input: &str) -> Result<Vec<&str>, c_int> {
                 while i < bytes.len() {
                     let b = bytes[i];
                     if b.is_ascii_whitespace()
-                        || matches!(b, b'\'' | b'"' | b'`' | b'[' | b'(' | b')')
+                        || matches!(b, b'\'' | b'"' | b'`' | b'[' | b'(' | b')' | b';')
                     {
                         break;
                     }
@@ -345,7 +352,10 @@ fn skip_paren_group(tokens: &[&str], i: usize) -> Option<usize> {
 /// column name, the type name (identifiers up to the first constraint keyword, with an optional
 /// parenthesised size), then column constraints. The affinity comes from the type name only.
 fn parse_column_def(tokens: &[&str]) -> Result<ColumnDef, c_int> {
-    if tokens[0].starts_with('(') {
+    if tokens[0].starts_with('(')
+        || matches!(tokens[0], "+" | "-")
+        || unquote_identifier(tokens[0]).is_empty()
+    {
         return Err(SQLITE_ERROR);
     }
     let mut def = ColumnDef {
@@ -533,18 +543,48 @@ fn skip_foreign_key_actions(tokens: &[&str], mut i: usize) -> Result<usize, c_in
                     .map(|t| t.to_ascii_uppercase())
                     .ok_or(SQLITE_ERROR)?;
                 i += match action.as_str() {
-                    "SET" | "NO" => 4,
+                    "SET" => {
+                        if !(is_word(tokens.get(i + 3), "NULL")
+                            || is_word(tokens.get(i + 3), "DEFAULT"))
+                        {
+                            return Err(SQLITE_ERROR);
+                        }
+                        4
+                    }
+                    "NO" => {
+                        if !is_word(tokens.get(i + 3), "ACTION") {
+                            return Err(SQLITE_ERROR);
+                        }
+                        4
+                    }
                     "CASCADE" | "RESTRICT" => 3,
                     _ => return Err(SQLITE_ERROR),
                 };
             }
-            "MATCH" | "INITIALLY" => i += 2,
+            "MATCH" => {
+                let name = tokens.get(i + 1).copied().ok_or(SQLITE_ERROR)?;
+                if name.starts_with('(')
+                    || matches!(name, "+" | "-")
+                    || unquote_identifier(name).is_empty()
+                {
+                    return Err(SQLITE_ERROR);
+                }
+                i += 2;
+            }
+            "INITIALLY" => {
+                if !(is_word(tokens.get(i + 1), "DEFERRED")
+                    || is_word(tokens.get(i + 1), "IMMEDIATE"))
+                {
+                    return Err(SQLITE_ERROR);
+                }
+                i += 2;
+            }
             "NOT" if is_word(tokens.get(i + 1), "DEFERRABLE") => i += 2,
             "DEFERRABLE" => i += 1,
             _ => break,
         }
     }
-    Ok(i.min(tokens.len()))
+    Ok(i)
 }
 
 /// Parses `CREATE VIRTUAL TABLE` module arguments (`argc`, `argv`) into a [`ParsedVtabDdl`].
@@ -581,7 +621,7 @@ pub(super) unsafe fn parse_vtab_ddl(
     } else {
         String::from("vtab")
     };
-    let mut raw_args = Vec::with_capacity(argc.saturating_sub(3) as usize);
+    let mut raw_args = Vec::with_capacity((argc as usize).saturating_sub(3));
     for i in 3..argc {
         if let Some(arg) = unsafe { argv_lossy_at(argv, i as isize) } {
             raw_args.push(arg);
@@ -700,7 +740,7 @@ fn parse_vtab_ddl_args(
         col_not_null.push(def.not_null);
         col_unique.push(def.unique);
     }
-    if col_names.is_empty() || col_names.len() >= 0x8000 || !has_primary_key {
+    if col_names.is_empty() || col_names.len() > MAX_VTAB_COLUMNS || !has_primary_key {
         return Err(SQLITE_ERROR);
     }
     let pk_affinity = col_affinities
@@ -1320,5 +1360,44 @@ mod tests {
                 "{bad_commas:?}"
             );
         }
+
+        // Malformed REFERENCES action/match/initially tails are rejected instead of clamping
+        // or swallowing subsequent constraints like UNIQUE.
+        for bad_fk in [
+            "k TEXT PRIMARY KEY, v INT REFERENCES p ON DELETE SET",
+            "k TEXT PRIMARY KEY, v INT REFERENCES p ON DELETE SET UNIQUE",
+            "k TEXT PRIMARY KEY, v INT REFERENCES p ON UPDATE NO",
+            "k TEXT PRIMARY KEY, v INT REFERENCES p ON UPDATE NO UNIQUE",
+            "k TEXT PRIMARY KEY, v INT REFERENCES p MATCH",
+            "k TEXT PRIMARY KEY, v INT REFERENCES p MATCH (foo)",
+            "k TEXT PRIMARY KEY, v INT REFERENCES p INITIALLY",
+            "k TEXT PRIMARY KEY, v INT REFERENCES p INITIALLY UNIQUE",
+        ] {
+            assert_eq!(
+                parse(&[&format!("columns='{bad_fk}'")]).err(),
+                Some(SQLITE_ERROR),
+                "{bad_fk}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_vtab_ddl_handles_argc_below_three_without_panicking() {
+        let mod_name = std::ffi::CString::new("aydb").unwrap();
+        let db_name = std::ffi::CString::new("main").unwrap();
+        let argv0: [*const c_char; 1] = [mod_name.as_ptr()];
+        let argv2: [*const c_char; 2] = [mod_name.as_ptr(), db_name.as_ptr()];
+
+        let parsed0 = unsafe { parse_vtab_ddl(0, std::ptr::null()) }.unwrap();
+        assert_eq!(parsed0.db_name, "main");
+        assert_eq!(parsed0.table_name, "vtab");
+
+        let parsed1 = unsafe { parse_vtab_ddl(1, argv0.as_ptr()) }.unwrap();
+        assert_eq!(parsed1.db_name, "main");
+        assert_eq!(parsed1.table_name, "vtab");
+
+        let parsed2 = unsafe { parse_vtab_ddl(2, argv2.as_ptr()) }.unwrap();
+        assert_eq!(parsed2.db_name, "main");
+        assert_eq!(parsed2.table_name, "vtab");
     }
 }
