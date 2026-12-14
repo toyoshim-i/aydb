@@ -241,8 +241,8 @@ mod scoped_guards {
 ///
 /// Keeping durable handles private inside this sibling module ensures no path in `src/engine/`
 /// can issue metadata, WAL, or blob-segment mutations without first proving via
-/// [`HealthGatedStorage::try_healthy`] that neither the engine, `BootMetaManager`, nor `CommitGate`
-/// is poisoned, and consuming the resulting one-shot [`HealthyEngine`] token.
+/// [`health::HealthGatedStorage::try_healthy`] that neither the engine, `BootMetaManager`, nor `CommitGate`
+/// is poisoned, and consuming the resulting one-shot [`health::HealthyEngine`] token.
 mod health {
     use std::collections::{BTreeMap, HashMap};
     use std::io;
@@ -408,7 +408,7 @@ mod health {
         pub(super) fn active_std_needs_roll(&self, needed: u64, max_bytes: u64) -> bool {
             self.active_std_writer
                 .as_ref()
-                .map(|w| w.current_len() > 0 && w.current_len() + needed > max_bytes)
+                .map(|w| w.current_len() > 0 && w.current_len().saturating_add(needed) > max_bytes)
                 .unwrap_or(true)
         }
 
@@ -421,7 +421,7 @@ mod health {
         ) -> bool {
             self.active_lru_writers
                 .get(&table_id)
-                .map(|w| w.current_len() > 0 && w.current_len() + needed > max_bytes)
+                .map(|w| w.current_len() > 0 && w.current_len().saturating_add(needed) > max_bytes)
                 .unwrap_or(true)
         }
 
@@ -1345,7 +1345,12 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         }
 
         let is_capped = self.capped_tables.contains_key(&table_id);
-        let logical_size = (pk.len() + value_len) as u32;
+        let logical_size = u32::try_from(pk.len().saturating_add(value_len)).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "row logical size exceeds u32::MAX",
+            )
+        })?;
         if let Some(ct) = self.capped_tables.get(&table_id) {
             if (3 + pk.len() + value_len) as u64 > ct.max_bytes {
                 return Err(io::Error::new(
@@ -1706,7 +1711,11 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                     }
                     _ => 0,
                 };
-                (0, (pk.len() + value_len) as u32, Vec::new())
+                (
+                    0,
+                    u32::try_from(pk.len().saturating_add(value_len)).unwrap_or(u32::MAX),
+                    Vec::new(),
+                )
             }
         };
 

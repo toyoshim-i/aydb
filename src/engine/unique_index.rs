@@ -193,7 +193,11 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                     },
                     (None, None) => 0,
                 };
-                (0, (pk.len() + value_len) as u32, Vec::new())
+                (
+                    0,
+                    u32::try_from(pk.len().saturating_add(value_len)).unwrap_or(u32::MAX),
+                    Vec::new(),
+                )
             }
         };
 

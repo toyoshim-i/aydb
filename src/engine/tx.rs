@@ -321,7 +321,7 @@ impl TxState {
         matches!(self, Self::InTx { core, .. } if core.is_active())
     }
 
-    /// True whenever a transaction is present, including [`TxPhase::FlushingWal`].
+    /// True whenever a transaction is present, including [`super::tx_fsm::TxPhase::FlushingWal`].
     #[inline]
     pub(super) fn is_in_tx(&self) -> bool {
         !matches!(self, Self::Idle)

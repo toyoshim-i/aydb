@@ -1213,6 +1213,13 @@ impl<F: PlatformFile> IdxSegmentReader<F> {
         let meta_offset = fr.read_u64_le()?;
         let meta_len = fr.read_u32_le()? as usize;
         let expected_meta_crc = fr.read_u32_le()?;
+        let reserved = fr.read_u32_le()?;
+        if reserved != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-zero reserved field in idx segment footer",
+            ));
+        }
 
         let expected_meta_offset = (num_blocks as u64).checked_mul(IDX_BLOCK_SIZE as u64);
         let expected_file_len = meta_offset

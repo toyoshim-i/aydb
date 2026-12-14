@@ -3,7 +3,7 @@
 //! Recovery replays exactly the batches below one **cut point** in the global LSN order and then
 //! decides, from the durable watermark, whether the cut lost anything that had been acknowledged:
 //!
-//! 1. Both streams are scanned past their first unusable sector ([`recover_single_wal_stream`]).
+//! 1. Both streams are scanned past their first unusable sector ([`super::recover_single_wal_stream`]).
 //! 2. Every intact batch is merged by LSN and the predecessor chain is walked ([`walk_chain`]).
 //!    The first broken link, unverifiable blob or batch that may not be replayed is the cut.
 //! 3. `floor`, the highest `durable_lsn` found anywhere, tells damage from the benign unsynced

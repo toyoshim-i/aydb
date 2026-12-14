@@ -804,7 +804,8 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                         }
                     }
                 } else {
-                    let logical_size = (pk.len() + val_len) as u32;
+                    let logical_size =
+                        u32::try_from(pk.len().saturating_add(val_len)).unwrap_or(u32::MAX);
                     if let Some((mkey, observed)) = corrupt_meta.remove(pk) {
                         // Count the row at its estimated size; under `Evict` it is queued for
                         // deletion (which cleans 'i'/'l' entries by scanning), under `Error` it

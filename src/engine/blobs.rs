@@ -529,7 +529,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         value: &[u8],
     ) -> io::Result<BlobPtr> {
         self.check_not_poisoned()?;
-        let needed = (16 + key.len() + value.len()) as u64;
+        let needed = 16u64
+            .saturating_add(key.len() as u64)
+            .saturating_add(value.len() as u64);
         match kind {
             BlobKind::Standard => {
                 if self

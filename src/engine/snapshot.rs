@@ -213,10 +213,12 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         token: &ReadSnapshotToken<FS::File>,
         mut f: impl FnMut(&EngineReader<'_, FS>) -> R,
     ) -> io::Result<R> {
-        assert_eq!(
-            token.snapshot.engine_id, self.engine_id,
-            "read snapshot token belongs to a different StorageEngine"
-        );
+        if token.snapshot.engine_id != self.engine_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read snapshot token belongs to a different StorageEngine",
+            ));
+        }
         let (r, extra) = self.run_read_src(ReadSource::Snapshot(&token.snapshot), |eng, cx| {
             f(&EngineReader {
                 eng,

@@ -416,10 +416,10 @@ pub(super) fn step(
     match event {
         TxEvent::Begin => {
             if let TxCoreState::InTx(ref mut core) = machine.state {
-                core.depth = core
-                    .depth
-                    .checked_add(1)
-                    .expect("transaction depth overflow");
+                let Some(next_depth) = core.depth.checked_add(1) else {
+                    return (machine, Err(TxError::InvalidPhase));
+                };
+                core.depth = next_depth;
                 (machine, Ok(TxEffects::empty()))
             } else {
                 machine.state = TxCoreState::InTx(TxCore::new(None));
@@ -434,10 +434,10 @@ pub(super) fn step(
                 if core.owner_conn != Some(conn_id) {
                     return (machine, Err(TxError::Busy));
                 }
-                core.depth = core
-                    .depth
-                    .checked_add(1)
-                    .expect("transaction depth overflow");
+                let Some(next_depth) = core.depth.checked_add(1) else {
+                    return (machine, Err(TxError::InvalidPhase));
+                };
+                core.depth = next_depth;
                 (machine, Ok(TxEffects::empty()))
             } else {
                 machine.state = TxCoreState::InTx(TxCore::new(Some(conn_id)));

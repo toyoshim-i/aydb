@@ -72,6 +72,11 @@ pub const MAX_FRAGMENT_DATA_LEN: usize = WAL_SECTOR_PAYLOAD_CAP - FRAGMENT_HEADE
 /// Conservative usable WAL bytes per 4 KB sector leaving fragment-header headroom.
 pub const EST_WAL_SECTOR_USABLE_BYTES: usize = 4070;
 
+/// Defensive cap on a single reassembled fragmented WAL batch during recovery (256 MiB) so a
+/// corrupted or crafted stream of `First` + `Middle*` fragments cannot trigger an unbounded heap
+/// allocation / OOM abort.
+const MAX_WAL_REASSEMBLED_BATCH_BYTES: usize = 256 * 1024 * 1024;
+
 /// Wire operation tags for [`WalRecord`] entries inside an encoded [`WalBatch`].
 pub const OP_PUT_INLINE: u8 = 1;
 pub const OP_PUT_BLOB_PTR: u8 = 2;
@@ -1344,15 +1349,40 @@ fn scan_sector(
             }
             FragmentType::First => {
                 // Also discards any prior dangling `First`/`Middle` chain.
-                *partial = Some(frag_data.to_vec());
+                let mut buf = Vec::new();
+                if buf.try_reserve(frag_data.len()).is_err() {
+                    *partial = None;
+                    return SectorScan::Corrupt;
+                }
+                buf.extend_from_slice(frag_data);
+                *partial = Some(buf);
             }
             FragmentType::Middle => match partial {
-                Some(buf) => buf.extend_from_slice(frag_data),
+                Some(buf) => {
+                    if buf
+                        .len()
+                        .checked_add(frag_data.len())
+                        .is_none_or(|n| n > MAX_WAL_REASSEMBLED_BATCH_BYTES)
+                        || buf.try_reserve(frag_data.len()).is_err()
+                    {
+                        *partial = None;
+                        return SectorScan::Corrupt;
+                    }
+                    buf.extend_from_slice(frag_data);
+                }
                 None if lenient => {}
                 None => return SectorScan::Corrupt,
             },
             FragmentType::Last => match partial.take() {
                 Some(mut buf) => {
+                    if buf
+                        .len()
+                        .checked_add(frag_data.len())
+                        .is_none_or(|n| n > MAX_WAL_REASSEMBLED_BATCH_BYTES)
+                        || buf.try_reserve(frag_data.len()).is_err()
+                    {
+                        return SectorScan::Corrupt;
+                    }
                     buf.extend_from_slice(frag_data);
                     match WalBatch::decode(&buf) {
                         Ok(batch) => out.push(batch),
