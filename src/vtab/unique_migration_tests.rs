@@ -148,7 +148,10 @@ fn a_synchronous_migration_syncs_once_regardless_of_row_count() {
             budget_rows: usize::MAX,
         };
         let outcome = unique_migration::migrate(&engine, &params, &mut None);
-        assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::Complete(g) if g != 0),
+            "{outcome:?}"
+        );
         counter.load(Ordering::SeqCst) - before
     }
     let sync = WriteDurability::SyncTransactional;
@@ -517,7 +520,7 @@ fn writers_between_chunks_keep_the_index_exact() {
         let mut chunks = 0;
         loop {
             match unique_migration::migrate(&engine, &params, &mut cursor) {
-                Outcome::Complete => break,
+                Outcome::Complete(_) => break,
                 Outcome::Incomplete => {}
                 other => panic!("{other:?}"),
             }
@@ -542,7 +545,7 @@ fn writers_between_chunks_keep_the_index_exact() {
         assert_u_index(&engine, &conn, &format!("seed {seed}"));
         // Idempotent: another full run changes nothing.
         let outcome = unique_migration::migrate(&engine, &params, &mut None);
-        assert!(matches!(outcome, Outcome::Complete));
+        assert!(matches!(outcome, Outcome::Complete(g) if g != 0));
         assert_u_index(&engine, &conn, &format!("seed {seed} rerun"));
     }
 }
@@ -578,7 +581,7 @@ fn another_connections_transaction_makes_the_migration_stand_aside() {
     other.execute_batch("COMMIT").unwrap();
     loop {
         match unique_migration::migrate(&fx.engine, &params, &mut cursor) {
-            Outcome::Complete => break,
+            Outcome::Complete(_) => break,
             Outcome::Incomplete => {}
             o => panic!("{o:?}"),
         }
@@ -703,7 +706,7 @@ fn migrate_after_pending_group_commit_preserves_new_unique_entry() {
     let mut cursor = None;
     assert!(matches!(
         migrate(&engine, &params, &mut cursor),
-        Outcome::Complete
+        Outcome::Complete(g) if g != 0
     ));
 
     let eng = engine.read().unwrap();
@@ -890,7 +893,10 @@ fn unique_migration_chunk_commits_in_single_wal_batch_and_recovers() {
             budget_rows: 512,
         };
         let outcome = unique_migration::migrate(&engine, &params, &mut None);
-        assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::Complete(g) if g != 0),
+            "{outcome:?}"
+        );
 
         let lsn_after = engine.read().unwrap().next_lsn();
         // 1 WAL batch for the entire 200-row chunk + 1 WAL batch for the completion marker.
@@ -1670,4 +1676,276 @@ fn unsupported_table_write_does_not_migrate_or_mutate_unique_marker() {
         Some(b"prior-unique-marker".as_slice()),
         "unsupported table must preserve any pre-existing UNIQUE marker"
     );
+}
+
+#[test]
+fn complete_outcome_carries_verified_marker_gen_against_intervening_invalidation() {
+    let fx = legacy_fixture("unique_mig_complete_marker_gen", "");
+    legacy_table(&fx, 10);
+    let def = std_def();
+    let params = Params {
+        table_id: 1,
+        vtab_token: None,
+        durability: WriteDurability::BufferedFast,
+        def: &def,
+        chunk_rows: 16,
+        budget_rows: 100,
+    };
+
+    let marker_gen = match unique_migration::migrate(&fx.engine, &params, &mut None) {
+        Outcome::Complete(g) => g,
+        other => panic!("expected Outcome::Complete, got {other:?}"),
+    };
+    assert_ne!(marker_gen, 0);
+    assert_eq!(marker_gen, fx.engine.read().unwrap().unique_marker_gen());
+
+    // Simulate another connection invalidating the marker after migrate() drops its lock
+    // but before the caller latches `UniqueReadyLatch`.
+    {
+        let mut eng = fx.engine.write().unwrap();
+        eng.remove_unique_marker(1, WriteDurability::BufferedFast)
+            .unwrap();
+    }
+
+    let latch = super::UniqueReadyLatch::unlatched();
+    assert!(latch.latch_if_committed(marker_gen, true));
+    let current_gen = fx.engine.read().unwrap().unique_marker_gen();
+    assert_ne!(current_gen, marker_gen);
+    assert!(
+        !latch.is_ready_for(current_gen),
+        "latching the generation captured by migrate() must not trust an invalidated marker"
+    );
+}
+
+#[test]
+fn export_formal_traces_unique_protocol() {
+    let fx = legacy_fixture("m4_unique_protocol_trace", "");
+    legacy_table(&fx, 4);
+    let def = std_def();
+    let sig1_bytes = def.marker_value();
+    let params = Params {
+        table_id: 1,
+        vtab_token: None,
+        durability: WriteDurability::BufferedFast,
+        def: &def,
+        chunk_rows: 16,
+        budget_rows: 100,
+    };
+
+    struct HandleSim {
+        hid: usize,
+        conn_id: usize,
+        schema_sig: Option<u64>,
+        unsupported: bool,
+        latch: super::UniqueReadyLatch,
+    }
+
+    let handles = [
+        HandleSim {
+            hid: 0,
+            conn_id: 1,
+            schema_sig: Some(1),
+            unsupported: false,
+            latch: super::UniqueReadyLatch::unlatched(),
+        },
+        HandleSim {
+            hid: 1,
+            conn_id: 2,
+            schema_sig: Some(1),
+            unsupported: false,
+            latch: super::UniqueReadyLatch::unlatched(),
+        },
+        HandleSim {
+            hid: 2,
+            conn_id: 1,
+            schema_sig: Some(2),
+            unsupported: true,
+            latch: super::UniqueReadyLatch::unlatched(),
+        },
+    ];
+
+    let fmt_opt = |v: Option<u64>| match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let marker_to_sig = |m: Option<Vec<u8>>| -> Option<u64> {
+        match m {
+            None => None,
+            Some(b) if b == sig1_bytes => Some(1),
+            Some(_) => Some(2),
+        }
+    };
+
+    let mut lines = Vec::new();
+    lines.push(
+        r#"{"kind":"header","schema":1,"fsm":"unique_protocol","source":"unique_migration_tests::export_formal_traces_unique_protocol"}"#
+            .to_string(),
+    );
+    lines.push(
+        r#"{"kind":"init","initial_marker":null,"handles":[{"hid":0,"conn_id":1,"schema_sig":1,"unsupported":false},{"hid":1,"conn_id":2,"schema_sig":1,"unsupported":false},{"hid":2,"conn_id":1,"schema_sig":2,"unsupported":true}]}"#
+            .to_string(),
+    );
+
+    let mut seq = 0usize;
+    let mut record = |event_json: &str,
+                      ok: bool,
+                      eng: &StorageEngine<OsFs>,
+                      tx_owner: Option<u64>| {
+        let committed_gen = eng.unique_marker_gen();
+        let committed_marker =
+            marker_to_sig(eng.unique_marker_view(ReadView::Committed, 1).unwrap());
+        let owner_marker = marker_to_sig(eng.unique_marker_view(ReadView::Owner, 1).unwrap());
+        let tx_modified_marker = eng.unique_marker_modified_in_tx();
+        let mut h_obs = Vec::with_capacity(handles.len());
+        for h in &handles {
+            let vgen = h.latch.raw_gen();
+            let latch_ready = h.latch.is_ready_for(committed_gen);
+            let plan_ready = if tx_owner == Some(h.conn_id as u64) && tx_modified_marker {
+                owner_marker == h.schema_sig
+            } else {
+                latch_ready
+            };
+            h_obs.push(format!(
+                r#"{{"hid":{},"verified_gen":{},"latch_ready":{},"plan_ready":{}}}"#,
+                h.hid, vgen, latch_ready, plan_ready
+            ));
+        }
+        lines.push(format!(
+            r#"{{"kind":"step","seq":{},"event":{},"ok":{},"committed_gen":{},"committed_marker":{},"tx_owner":{},"tx_modified_marker":{},"owner_marker":{},"handles":[{}]}}"#,
+            seq,
+            event_json,
+            ok,
+            committed_gen,
+            fmt_opt(committed_marker),
+            fmt_opt(tx_owner),
+            tx_modified_marker,
+            fmt_opt(owner_marker),
+            h_obs.join(","),
+        ));
+        seq += 1;
+    };
+
+    // 0. Latch before migration fails because committed_marker is None != Some(1).
+    {
+        let eng = fx.engine.read().unwrap();
+        let matches_sig = eng
+            .unique_marker_view(ReadView::Committed, 1)
+            .unwrap()
+            .as_deref()
+            == Some(sig1_bytes.as_slice());
+        assert!(!matches_sig);
+        handles[0].latch.invalidate();
+        record(r#"{"tag":"LatchFromCommitted","hid":0}"#, false, &eng, None);
+    }
+
+    // 1. Live unique_migration::migrate() commits marker sig 1 and returns its verified generation.
+    let migrated_gen = match unique_migration::migrate(&fx.engine, &params, &mut None) {
+        Outcome::Complete(g) => g,
+        other => panic!("expected Outcome::Complete, got {other:?}"),
+    };
+    {
+        let eng = fx.engine.read().unwrap();
+        record(
+            r#"{"tag":"UpdateMarker","conn_id":1,"new_marker":1}"#,
+            true,
+            &eng,
+            None,
+        );
+        // 2. Handle 0 latches the generation captured by migrate().
+        assert!(handles[0].latch.latch_if_committed(migrated_gen, true));
+        record(r#"{"tag":"LatchFromCommitted","hid":0}"#, true, &eng, None);
+    }
+
+    // 3. Unsupported handle 2 refuses writes without altering any marker or latch.
+    {
+        let eng = fx.engine.read().unwrap();
+        record(
+            r#"{"tag":"WriteRow","hid":2}"#,
+            !handles[2].unsupported,
+            &eng,
+            None,
+        );
+    }
+
+    // 4. Connection 2 begins a transaction and removes the marker inside the transaction.
+    {
+        let mut eng = fx.engine.write().unwrap();
+        eng.begin_transaction_for_conn(2).unwrap();
+        record(r#"{"tag":"BeginTx","conn_id":2}"#, true, &eng, Some(2));
+
+        eng.remove_unique_marker(1, WriteDurability::BufferedFast)
+            .unwrap();
+        record(
+            r#"{"tag":"UpdateMarker","conn_id":2,"new_marker":null}"#,
+            true,
+            &eng,
+            Some(2),
+        );
+
+        // 5. While tx_modified_marker is true, handle 1 must not latch committed_gen.
+        let allow_latch = !eng.unique_marker_modified_in_tx();
+        assert!(!allow_latch);
+        handles[1]
+            .latch
+            .latch_if_committed(eng.unique_marker_gen(), allow_latch);
+        record(
+            r#"{"tag":"LatchFromCommitted","hid":1}"#,
+            true,
+            &eng,
+            Some(2),
+        );
+
+        // 6. Rollback bumps unique_marker_gen(), invalidating handle 0's prior latch.
+        eng.rollback_transaction().unwrap();
+        record(r#"{"tag":"RollbackTx"}"#, true, &eng, None);
+    }
+
+    // 7. Handle 0 re-latches on the post-rollback generation (committed marker is still sig 1).
+    {
+        let eng = fx.engine.read().unwrap();
+        assert!(
+            handles[0]
+                .latch
+                .latch_if_committed(eng.unique_marker_gen(), !eng.unique_marker_modified_in_tx())
+        );
+        record(r#"{"tag":"LatchFromCommitted","hid":0}"#, true, &eng, None);
+    }
+
+    // 8. Connection 1 removes the marker in a transaction and commits; handle 0 is invalidated.
+    {
+        let mut eng = fx.engine.write().unwrap();
+        eng.begin_transaction_for_conn(1).unwrap();
+        record(r#"{"tag":"BeginTx","conn_id":1}"#, true, &eng, Some(1));
+
+        eng.remove_unique_marker(1, WriteDurability::BufferedFast)
+            .unwrap();
+        record(
+            r#"{"tag":"UpdateMarker","conn_id":1,"new_marker":null}"#,
+            true,
+            &eng,
+            Some(1),
+        );
+
+        eng.commit_transaction().unwrap();
+        record(r#"{"tag":"CommitTx"}"#, true, &eng, None);
+
+        // 9. Disconnect invalidates handle 0 explicitly.
+        handles[0].latch.invalidate();
+        record(
+            r#"{"tag":"DisconnectInvalidate","hid":0}"#,
+            true,
+            &eng,
+            None,
+        );
+    }
+
+    let ndjson = format!("{}\n", lines.join("\n"));
+    if let Some(dir) = std::env::var_os("AYDB_EXPORT_TRACES_DIR") {
+        if !dir.is_empty() {
+            let dir_path = std::path::Path::new(&dir);
+            std::fs::create_dir_all(dir_path).expect("create AYDB_EXPORT_TRACES_DIR");
+            std::fs::write(dir_path.join("unique_protocol_scenarios.ndjson"), &ndjson)
+                .expect("write unique_protocol_scenarios.ndjson");
+        }
+    }
 }

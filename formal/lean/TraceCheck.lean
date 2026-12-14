@@ -7,8 +7,9 @@ set_option autoImplicit false
   Executable trace-refinement oracle `aydb-trace-check`.
 
   Verifies Schema v1 NDJSON execution traces exported from `aydb`'s live
-  storage engine, SQLite VTab adapter, `WalLinks`, and `judge` tests against
-  the mechanized Lean 4 state machines (`TxFsm` and `WalRecovery`).
+  storage engine, SQLite VTab adapter, `UniqueProtocol`, `WalLinks`, and `judge`
+  tests against the mechanized Lean 4 state machines (`TxFsm`, `UniqueProtocol`,
+  and `WalRecovery`).
 
   Zero `import Lean`, zero `partial`, zero `unsafe`, zero `sorry`.
 -/
@@ -17,6 +18,7 @@ namespace AydbFormal.TraceCheck
 
 open AydbFormal.Json
 open AydbFormal.TxFsm
+open AydbFormal.UniqueProtocol
 open AydbFormal.WalRecovery
 
 private def isBlankLine (line : String) : Bool :=
@@ -434,6 +436,142 @@ private def verifyWalJudgeCases : List String → Nat → Except String Nat
           else
             verifyWalJudgeCases rest (idx + 1)
 
+private def optNat (j : Json) (key : String) : Except String (Option Nat) := do
+  match ← reqField j key with
+  | .null => .ok none
+  | other => return some (← asNat other)
+
+private structure UniqueHandleSpec where
+  hid : Nat
+  connId : Nat
+  schemaSig : Option Nat
+  unsupported : Bool
+  deriving DecidableEq, Repr
+
+private structure UniqueHandleObs where
+  hid : Nat
+  verifiedGen : Nat
+  latchReady : Bool
+  planReady : Bool
+  deriving DecidableEq, Repr
+
+private def decodeUniqueHandleSpec (j : Json) : Except String UniqueHandleSpec := do
+  let hid ← reqNat j "hid"
+  let connId ← reqNat j "conn_id"
+  let schemaSig ← optNat j "schema_sig"
+  let unsupported ← reqBool j "unsupported"
+  return { hid, connId, schemaSig, unsupported }
+
+private def decodeUniqueHandleObs (j : Json) : Except String UniqueHandleObs := do
+  let hid ← reqNat j "hid"
+  let verifiedGen ← reqNat j "verified_gen"
+  let latchReady ← reqBool j "latch_ready"
+  let planReady ← reqBool j "plan_ready"
+  return { hid, verifiedGen, latchReady, planReady }
+
+private def decodeUniqueEvent (j : Json) : Except String UniqueEvent := do
+  let tag ← reqStr j "tag"
+  match tag with
+  | "BeginTx" =>
+      let connId ← reqNat j "conn_id"
+      .ok (.beginTx connId)
+  | "LatchFromCommitted" =>
+      let hid ← reqNat j "hid"
+      .ok (.latchFromCommitted hid)
+  | "WriteRow" =>
+      let hid ← reqNat j "hid"
+      .ok (.writeRow hid)
+  | "UpdateMarker" =>
+      let connId ← reqNat j "conn_id"
+      let newMarker ← optNat j "new_marker"
+      .ok (.updateMarker connId newMarker)
+  | "CommitTx" => .ok .commitTx
+  | "RollbackTx" => .ok .rollbackTx
+  | "DisconnectInvalidate" =>
+      let hid ← reqNat j "hid"
+      .ok (.disconnectInvalidate hid)
+  | other => .error s!"unknown UniqueEvent tag `{other}`"
+
+private def lookupHandleSpec (specs : List UniqueHandleSpec) (hid : Nat) : Option UniqueHandleSpec :=
+  specs.find? (fun s => s.hid == hid)
+
+private def checkUniqueHandleObs (seq : Nat) (sys : UniqueSystem) :
+    List UniqueHandleObs → Except String Unit
+  | [] => .ok ()
+  | obs :: rest => do
+      let h := sys.handles obs.hid
+      let actualLatch := latchReadyFor sys obs.hid
+      let actualPlan := planUniqueReady sys obs.hid
+      if h.verifiedGen > sys.committedGen then
+        .error s!"unique_protocol seq {seq} hid {obs.hid}: verifiedGen exceeds committedGen"
+      else if h.verifiedGen == sys.committedGen && sys.committedMarker != h.schemaSig then
+        .error s!"unique_protocol seq {seq} hid {obs.hid}: INV-VTAB-1 violation (latched mismatched marker)"
+      else if h.verifiedGen != obs.verifiedGen then
+        .error s!"unique_protocol seq {seq} hid {obs.hid}: verified_gen mismatch: expected {obs.verifiedGen}, got {h.verifiedGen}"
+      else if actualLatch != obs.latchReady then
+        .error s!"unique_protocol seq {seq} hid {obs.hid}: latch_ready mismatch: expected {obs.latchReady}, got {actualLatch}"
+      else if actualPlan != obs.planReady then
+        .error s!"unique_protocol seq {seq} hid {obs.hid}: plan_ready mismatch: expected {obs.planReady}, got {actualPlan}"
+      else
+        checkUniqueHandleObs seq sys rest
+
+private def verifyUniqueProtocolLines :
+    List String → Nat → Option UniqueSystem → Except String Nat
+  | [], stepCount, _ =>
+      if stepCount == 0 then
+        .error "unique_protocol trace contains zero steps"
+      else
+        .ok stepCount
+  | line :: rest, seqIdx, curOpt => do
+      let j ← parseJson line
+      match ← reqStr j "kind" with
+      | "init" =>
+          let initialMarker ← optNat j "initial_marker"
+          let rawHandles ← reqField j "handles" >>= asArr
+          let specs ← decodeList decodeUniqueHandleSpec rawHandles
+          let sys := UniqueSystem.init
+            (fun hid => match lookupHandleSpec specs hid with | some s => s.schemaSig | none => none)
+            (fun hid => match lookupHandleSpec specs hid with | some s => s.connId | none => 0)
+            (fun hid => match lookupHandleSpec specs hid with | some s => s.unsupported | none => false)
+            initialMarker
+          verifyUniqueProtocolLines rest seqIdx (some sys)
+      | "step" =>
+          match curOpt with
+          | none => .error s!"unique_protocol step {seqIdx}: missing prior `init` record"
+          | some cur =>
+              let seq ← reqNat j "seq"
+              if seq != seqIdx then
+                .error s!"unique_protocol seq mismatch: expected {seqIdx}, got {seq}"
+              else
+                let ev ← reqField j "event" >>= decodeUniqueEvent
+                let expectedOk ← reqBool j "ok"
+                let expectedGen ← reqNat j "committed_gen"
+                let expectedCommitted ← optNat j "committed_marker"
+                let expectedOwner ← optNat j "tx_owner"
+                let expectedMod ← reqBool j "tx_modified_marker"
+                let expectedOwnerMarker ← optNat j "owner_marker"
+                let rawObs ← reqField j "handles" >>= asArr
+                let obsList ← decodeList decodeUniqueHandleObs rawObs
+                let (actualSys, actualOk) := stepUnique cur ev
+                if actualSys.committedGen < 1 then
+                  .error s!"unique_protocol seq {seq}: committedGen < 1"
+                else if actualOk != expectedOk then
+                  .error s!"unique_protocol seq {seq}: ok mismatch: expected {expectedOk}, got {actualOk}"
+                else if actualSys.committedGen != expectedGen then
+                  .error s!"unique_protocol seq {seq}: committed_gen mismatch: expected {expectedGen}, got {actualSys.committedGen}"
+                else if actualSys.committedMarker != expectedCommitted then
+                  .error s!"unique_protocol seq {seq}: committed_marker mismatch: expected {reprStr expectedCommitted}, got {reprStr actualSys.committedMarker}"
+                else if actualSys.txOwner != expectedOwner then
+                  .error s!"unique_protocol seq {seq}: tx_owner mismatch: expected {reprStr expectedOwner}, got {reprStr actualSys.txOwner}"
+                else if actualSys.txModifiedMarker != expectedMod then
+                  .error s!"unique_protocol seq {seq}: tx_modified_marker mismatch: expected {expectedMod}, got {actualSys.txModifiedMarker}"
+                else if actualSys.ownerMarker != expectedOwnerMarker then
+                  .error s!"unique_protocol seq {seq}: owner_marker mismatch: expected {reprStr expectedOwnerMarker}, got {reprStr actualSys.ownerMarker}"
+                else
+                  checkUniqueHandleObs seq actualSys obsList
+                  verifyUniqueProtocolLines rest (seqIdx + 1) (some actualSys)
+      | other => .error s!"unique_protocol seq {seqIdx}: unexpected kind `{other}`"
+
 private def verifyTraceContents (contents : String) : Except String (String × Nat) := do
   let lines := filterNonBlank (contents.splitOn "\n")
   match lines with
@@ -458,6 +596,9 @@ private def verifyTraceContents (contents : String) : Except String (String × N
               .ok (fsm, n)
           | "wal_judge" =>
               let n ← verifyWalJudgeCases body 0
+              .ok (fsm, n)
+          | "unique_protocol" =>
+              let n ← verifyUniqueProtocolLines body 0 none
               .ok (fsm, n)
           | other => .error s!"unsupported fsm `{other}`"
 

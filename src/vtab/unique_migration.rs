@@ -46,14 +46,25 @@ pub(crate) struct Params<'a> {
 
 #[derive(Debug)]
 pub(crate) enum Outcome {
-    /// The marker for the current definition is committed.
-    Complete,
+    /// The marker for the current definition is committed, carrying the committed
+    /// `unique_marker_gen()` captured under the same engine write lock that verified the marker
+    /// (or `0` if latching is disallowed).
+    Complete(u64),
     /// The budget ran out; call again with the same cursor.
     Incomplete,
     /// A transaction is open (this connection's or another's); nothing was changed for it.
     Skipped,
     /// A row or the engine failed. No marker was written.
     Failed(io::Error),
+}
+
+#[inline]
+fn committed_marker_gen_for_latch<FS: PlatformFs>(eng: &StorageEngine<FS>) -> u64 {
+    if !eng.in_active_transaction() && !eng.unique_marker_modified_in_tx() {
+        eng.unique_marker_gen()
+    } else {
+        0
+    }
 }
 
 /// Runs the migration until the budget is spent. `cursor` is the last primary key done.
@@ -84,9 +95,9 @@ pub(crate) fn migrate<FS: PlatformFs>(
         }
         if empty_def {
             return match eng.unique_marker_view(ReadView::Committed, p.table_id) {
-                Ok(None) => Outcome::Complete,
+                Ok(None) => Outcome::Complete(committed_marker_gen_for_latch(&eng)),
                 Ok(Some(_)) => match eng.remove_unique_marker(p.table_id, p.durability) {
-                    Ok(()) => Outcome::Complete,
+                    Ok(()) => Outcome::Complete(committed_marker_gen_for_latch(&eng)),
                     Err(e) => Outcome::Failed(e),
                 },
                 Err(e) => Outcome::Failed(e),
@@ -94,7 +105,9 @@ pub(crate) fn migrate<FS: PlatformFs>(
         }
         let want = want.as_ref().expect("non-empty unique def has a marker");
         match eng.unique_marker_view(ReadView::Committed, p.table_id) {
-            Ok(Some(found)) if found == *want => return Outcome::Complete,
+            Ok(Some(found)) if found == *want => {
+                return Outcome::Complete(committed_marker_gen_for_latch(&eng));
+            }
             Ok(Some(_)) => {
                 // Built for another definition: stop trusting it before touching the entries.
                 if let Err(e) = eng.remove_unique_marker(p.table_id, WriteDurability::BufferedFast)
@@ -144,7 +157,9 @@ pub(crate) fn migrate<FS: PlatformFs>(
                     return Outcome::Failed(e);
                 }
                 return match eng.unique_marker_view(ReadView::Committed, p.table_id) {
-                    Ok(Some(found)) if found == *want => Outcome::Complete,
+                    Ok(Some(found)) if found == *want => {
+                        Outcome::Complete(committed_marker_gen_for_latch(&eng))
+                    }
                     Ok(_) => Outcome::Failed(io::Error::other("UNIQUE index marker not visible")),
                     Err(e) => Outcome::Failed(e),
                 };

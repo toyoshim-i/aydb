@@ -67,13 +67,8 @@ fn migrate_unique_index_before_begin(vtab: &AydbVTab) {
         budget_rows: unique_migration::ROWS_PER_BEGIN,
     };
     match unique_migration::migrate(&vtab.engine, &params, &mut cursor) {
-        unique_migration::Outcome::Complete => {
-            if let Ok(eng) = vtab.engine.read() {
-                vtab.unique_ready.latch_if_committed(
-                    eng.unique_marker_gen(),
-                    !eng.in_active_transaction() && !eng.unique_marker_modified_in_tx(),
-                );
-            }
+        unique_migration::Outcome::Complete(marker_gen) => {
+            vtab.unique_ready.latch_if_committed(marker_gen, true);
         }
         unique_migration::Outcome::Incomplete | unique_migration::Outcome::Skipped => {}
         unique_migration::Outcome::Failed(e) => {

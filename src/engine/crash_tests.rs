@@ -3287,7 +3287,7 @@ fn power_cut_during_unique_index_migration_resumes_to_an_exact_index() {
             budget_rows: usize::MAX,
         };
         let lock = std::sync::RwLock::new(e);
-        let acknowledged = matches!(migrate(&lock, &params, &mut None), Outcome::Complete);
+        let acknowledged = matches!(migrate(&lock, &params, &mut None), Outcome::Complete(_));
         let span = fs.op_stats().0 - start;
         fs.cut_now();
         drop(lock);
@@ -3308,7 +3308,10 @@ fn power_cut_during_unique_index_migration_resumes_to_an_exact_index() {
         // Resuming from nothing completes and leaves an exact index.
         let lock = std::sync::RwLock::new(e);
         let outcome = migrate(&lock, &params, &mut None);
-        assert!(matches!(outcome, Outcome::Complete), "{outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::Complete(g) if g != 0),
+            "{outcome:?}"
+        );
         let mut e = lock.into_inner().unwrap();
         exact(&mut e, &format!("after resume (seed {seed}, cut {cut:?})"));
         span
