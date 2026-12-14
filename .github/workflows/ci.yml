@@ -48,7 +48,8 @@ jobs:
       # Each step disables `set -e` around the pipeline so both PIPESTATUS[0]
       # (cargo) and PIPESTATUS[1] (tee) are captured without masking failures.
       - name: Prepare results directory
-        run: mkdir -p results && : > results/test-status.txt
+        run: |
+          mkdir -p results && : > results/test-status.txt
 
       - name: Format
         run: |
