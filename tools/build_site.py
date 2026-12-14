@@ -23,6 +23,8 @@ Missing files are reported as "no result"; they never abort the build.
 """
 
 import argparse
+import base64
+import hashlib
 import html
 import math
 import posixpath
@@ -211,26 +213,7 @@ def esc(text):
     return html.escape(str(text), quote=True)
 
 
-def page(title, body, root, current, extra_head=""):
-    """Wrap a body fragment in the shared layout. `root` is the relative
-    path from the page to the site root ("" or "../" ...)."""
-    nav = "".join(
-        '<a href="{}{}"{}>{}</a>'.format(
-            root, href, ' class="current"' if key == current else "", label
-        )
-        for key, label, href in NAV_ITEMS
-    )
-    return (
-        "<!doctype html>\n"
-        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>{}</title>\n<style>{}</style>\n{}</head>\n<body>\n"
-        '<nav class="site">{}</nav>\n<main>\n{}\n</main>\n</body>\n</html>\n'
-    ).format(esc(title), CSS, extra_head, nav, body)
-
-
-MERMAID_SCRIPT = """<script src="https://cdn.jsdelivr.net/npm/mermaid@%s/dist/mermaid.min.js" integrity="%s" crossorigin="anonymous"></script>
-<script type="module">
+MERMAID_INIT_JS = """
 const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
 document.querySelectorAll("pre > code.language-mermaid").forEach((code) => {
   const pre = code.parentElement;
@@ -241,8 +224,51 @@ document.querySelectorAll("pre > code.language-mermaid").forEach((code) => {
 });
 window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "default" });
 await window.mermaid.run({ querySelector: "pre.mermaid" });
-</script>
-""" % (MERMAID_VERSION, MERMAID_SRI)
+"""
+
+MERMAID_INIT_SHA256 = base64.b64encode(
+    hashlib.sha256(MERMAID_INIT_JS.encode("utf-8")).digest()
+).decode("ascii")
+
+MERMAID_SCRIPT = (
+    '<script src="https://cdn.jsdelivr.net/npm/mermaid@%s/dist/mermaid.min.js" '
+    'integrity="%s" crossorigin="anonymous"></script>\n'
+    '<script type="module">%s</script>\n'
+) % (MERMAID_VERSION, MERMAID_SRI, MERMAID_INIT_JS)
+
+CSP_BASE_DIRECTIVES = (
+    "default-src 'self'; "
+    "style-src 'unsafe-inline'; "
+    "img-src 'self' https://toyoshim-i.github.io https://github.com data:; "
+    "object-src 'none'; "
+    "base-uri 'self'"
+)
+
+CSP_DEFAULT = "script-src 'none'; " + CSP_BASE_DIRECTIVES
+CSP_MERMAID = (
+    "script-src https://cdn.jsdelivr.net 'sha256-%s'; " % MERMAID_INIT_SHA256
+    + CSP_BASE_DIRECTIVES
+)
+
+
+def page(title, body, root, current, extra_head=""):
+    """Wrap a body fragment in the shared layout. `root` is the relative
+    path from the page to the site root ("" or "../" ...)."""
+    nav = "".join(
+        '<a href="{}{}"{}>{}</a>'.format(
+            root, href, ' class="current"' if key == current else "", label
+        )
+        for key, label, href in NAV_ITEMS
+    )
+    csp = CSP_MERMAID if MERMAID_SCRIPT in extra_head else CSP_DEFAULT
+    return (
+        "<!doctype html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<meta http-equiv="Content-Security-Policy" content="{}">\n'
+        "<title>{}</title>\n<style>{}</style>\n{}</head>\n<body>\n"
+        '<nav class="site">{}</nav>\n<main>\n{}\n</main>\n</body>\n</html>\n'
+    ).format(esc(csp), esc(title), CSS, extra_head, nav, body)
 
 
 def wrap_tables(fragment):

@@ -263,6 +263,19 @@ class TestBuildSite(unittest.TestCase):
         self.assertIn('crossorigin="anonymous"', build_site.MERMAID_SCRIPT)
         self.assertIn('securityLevel: "strict"', build_site.MERMAID_SCRIPT)
 
+    def test_page_emits_strict_csp_meta(self):
+        plain_html = build_site.page("Plain", "<p>ok</p>", "", "overview")
+        self.assertIn('http-equiv="Content-Security-Policy"', plain_html)
+        self.assertIn("script-src &#x27;none&#x27;", plain_html)
+        self.assertIn("object-src &#x27;none&#x27;", plain_html)
+
+        mermaid_html = build_site.page(
+            "Diagram", "<pre>a</pre>", "", "docs", build_site.MERMAID_SCRIPT
+        )
+        self.assertIn("https://cdn.jsdelivr.net", mermaid_html)
+        self.assertIn(f"&#x27;sha256-{build_site.MERMAID_INIT_SHA256}&#x27;", mermaid_html)
+        self.assertNotIn("script-src &#x27;unsafe-inline&#x27;", mermaid_html)
+
     def test_ensure_within_repo_rejects_escape(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
