@@ -222,7 +222,7 @@ impl HandlePool {
     }
 
     pub fn register(&self, path: &Path, file: &Arc<UnixPlatformFile>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.tracked.retain(|th| th.file.strong_count() > 0);
         if inner.tracked.is_empty() {
             inner.clock_hand = 0;
@@ -236,7 +236,7 @@ impl HandlePool {
     }
 
     pub fn ensure_capacity_before_open(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.evict_if_needed(&mut inner);
     }
 
@@ -306,7 +306,7 @@ impl HandlePool {
     /// it from eviction, so the file stays readable through that descriptor after it is unlinked.
     fn pin_open_before_unlink(&self, path: &Path) -> io::Result<()> {
         let handles: Vec<Arc<UnixPlatformFile>> = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner
                 .tracked
                 .iter()
@@ -452,13 +452,17 @@ impl UnixPlatformFile {
             FdSlot::Pooled(lock) => lock,
         };
         {
-            let guard = lock.read().unwrap();
+            let guard = lock
+                .read()
+                .map_err(|_| io::Error::other("pooled file handle lock poisoned"))?;
             if let Some(ref file) = *guard {
                 self.referenced.store(true, Ordering::Relaxed);
                 return f(file);
             }
         }
-        let mut guard = lock.write().unwrap();
+        let mut guard = lock
+            .write()
+            .map_err(|_| io::Error::other("pooled file handle lock poisoned"))?;
         if let Some(ref file) = *guard {
             self.referenced.store(true, Ordering::Relaxed);
             return f(file);
@@ -471,10 +475,10 @@ impl UnixPlatformFile {
             .write(self.writable)
             .open(&self.path)?;
         apply_open_hint(&reopened, self.hint);
-        *guard = Some(reopened);
+        let file = guard.insert(reopened);
         self.descriptor_open.store(true, Ordering::Release);
         self.referenced.store(true, Ordering::Relaxed);
-        f(guard.as_ref().unwrap())
+        f(file)
     }
 
     /// Whether the underlying file descriptor is currently open in memory.
@@ -488,7 +492,7 @@ impl UnixPlatformFile {
 
 impl PlatformFile for UnixPlatformFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        self.with_file(|f| FileExt::read_at(f, buf, offset))
+        self.with_file(|f| retry_eintr(|| FileExt::read_at(f, buf, offset)))
     }
 
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -569,7 +573,7 @@ impl PlatformFile for UnixPlatformFile {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.sync_with(|f| f.sync_data())
+            self.sync_with(|f| retry_eintr(|| f.sync_data()))
         }
     }
 
@@ -580,7 +584,7 @@ impl PlatformFile for UnixPlatformFile {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.sync_with(|f| f.sync_all())
+            self.sync_with(|f| retry_eintr(|| f.sync_all()))
         }
     }
 }
@@ -638,7 +642,7 @@ impl UnixPlatformFs {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.dir_file.sync_all()
+            retry_eintr(|| self.dir_file.sync_all())
         }
     }
     fn remove_file_raw(&self, rel_name: &str) -> io::Result<bool> {
