@@ -385,8 +385,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_best_index(
         } else {
             unsafe { core::slice::from_raw_parts_mut(a_constraint_usage, n) }
         };
-        for slot in 0..plan.num_used {
-            let idx = plan.used_constraints[slot];
+        for (slot, &idx) in plan.used_constraints[..plan.num_used].iter().enumerate() {
             usages[idx].argvIndex = (slot + 1) as c_int;
             usages[idx].omit = 0;
         }

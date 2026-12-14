@@ -997,12 +997,24 @@ mod tests {
                 let eng_arc = self.engine.lock().unwrap().clone();
                 if let Some(eng_arc) = eng_arc {
                     if let Ok(mut eng) = eng_arc.try_write() {
-                        if let Ok(prev) =
-                            self.races_left
-                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                                    n.checked_sub(1)
-                                })
-                        {
+                        let prev = {
+                            let mut cur = self.races_left.load(Ordering::Acquire);
+                            loop {
+                                let Some(next) = cur.checked_sub(1) else {
+                                    break None;
+                                };
+                                match self.races_left.compare_exchange_weak(
+                                    cur,
+                                    next,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                ) {
+                                    Ok(v) => break Some(v),
+                                    Err(actual) => cur = actual,
+                                }
+                            }
+                        };
+                        if let Some(prev) = prev {
                             let _ = eng.compact();
                             for r in 0..3u32 {
                                 let _ = eng.put_row(

@@ -111,11 +111,18 @@ impl AccessTracker {
     /// Allocates the next monotonically increasing `AccessTick`.
     #[inline]
     pub fn next_tick(&self) -> u64 {
-        self.next_tick
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_add(1))
-            })
-            .unwrap()
+        let mut cur = self.next_tick.load(Ordering::Relaxed);
+        loop {
+            match self.next_tick.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(prev) => return prev,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Advances the internal tick counter so it is strictly greater than `observed_tick`

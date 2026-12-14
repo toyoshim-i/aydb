@@ -529,10 +529,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                         IndexValue::Blob(ptr) => MergedValueRef::Blob(*ptr),
                         IndexValue::Tombstone => return Ok(true),
                     };
-                    if emitter.emit(&k[3..], k, val_ref)? && emitter.reached_limit() {
-                        return Ok(false);
-                    }
-                    Ok(true)
+                    Ok(!(emitter.emit(&k[3..], k, val_ref)? && emitter.reached_limit()))
                 },
             )?;
             emitter.finish();
