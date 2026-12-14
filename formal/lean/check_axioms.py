@@ -19,6 +19,11 @@ FORBIDDEN_PATTERNS = [
 ]
 
 
+CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\[^\n]|[^'\\\n])'"
+)
+
+
 def strip_lean_comments(src: str) -> str:
     out = []
     i = 0
@@ -54,6 +59,13 @@ def strip_lean_comments(src: str) -> str:
         elif ch == "-" and nxt == "-":
             while i < n and src[i] != "\n":
                 i += 1
+        elif ch == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'")):
+            m = CHAR_LITERAL_RE.match(src, i)
+            if m:
+                i = m.end()
+                continue
+            out.append(ch)
+            i += 1
         elif ch == '"':
             in_string = True
             i += 1
@@ -84,7 +96,9 @@ def collect_declared_theorems() -> set[str]:
     declared: set[str] = set()
     ns_re = re.compile(r"^\s*namespace\s+([A-Za-z0-9_.']+)\s*$")
     end_re = re.compile(r"^\s*end\s+([A-Za-z0-9_.']+)\s*$")
-    thm_re = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)*theorem\s+([A-Za-z0-9_']+)")
+    thm_re = re.compile(
+        r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected)\s+)?(?:theorem|lemma)\s+([A-Za-z0-9_']+)"
+    )
 
     for path in sorted((ROOT / "AydbFormal").glob("*.lean")):
         if path.name == "AxiomCheck.lean":
