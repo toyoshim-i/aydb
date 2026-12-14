@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use super::path::{normalize_db_root_path, validate_flat_file_name};
 use super::{DB_LOCK_FILE_NAME, OpenHint, PlatformFile, PlatformFs, PreallocStrategy};
@@ -222,7 +222,7 @@ impl HandlePool {
     }
 
     pub fn register(&self, path: &Path, file: &Arc<UnixPlatformFile>) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.tracked.retain(|th| th.file.strong_count() > 0);
         if inner.tracked.is_empty() {
             inner.clock_hand = 0;
@@ -236,7 +236,7 @@ impl HandlePool {
     }
 
     pub fn ensure_capacity_before_open(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         self.evict_if_needed(&mut inner);
     }
 
@@ -306,7 +306,7 @@ impl HandlePool {
     /// it from eviction, so the file stays readable through that descriptor after it is unlinked.
     fn pin_open_before_unlink(&self, path: &Path) -> io::Result<()> {
         let handles: Vec<Arc<UnixPlatformFile>> = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner
                 .tracked
                 .iter()
@@ -589,6 +589,23 @@ impl PlatformFile for UnixPlatformFile {
     }
 }
 
+/// Best-effort fsync of a parent directory after creating a brand-new database root directory.
+/// Environments where the parent directory is execute-only (`--x`) or does not support directory
+/// fsync are tolerated so opening a fresh database never fails unnecessarily.
+fn sync_dir_path_best_effort(dir: &Path) {
+    let Ok(file) = File::open(dir) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let _ = macos_sync_file_durable(&file);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = retry_eintr(|| file.sync_all());
+    }
+}
+
 /// Unix implementation of [`PlatformFs`].
 #[derive(Debug, Clone)]
 pub struct UnixPlatformFs {
@@ -608,7 +625,13 @@ impl UnixPlatformFs {
         create: bool,
         pool_cap: usize,
     ) -> io::Result<Self> {
+        let existed = root.as_ref().exists();
         let normalized = normalize_db_root_path(root.as_ref(), create)?;
+        if create && !existed {
+            if let Some(parent) = normalized.parent() {
+                sync_dir_path_best_effort(parent);
+            }
+        }
         let dir_file = File::open(&normalized)?;
         let lock_path = normalized.join(DB_LOCK_FILE_NAME);
         let lock_file = OpenOptions::new()
