@@ -1352,7 +1352,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             )
         })?;
         if let Some(ct) = self.capped_tables.get(&table_id) {
-            if (3 + pk.len() + value_len) as u64 > ct.max_bytes {
+            if u64::from(logical_size) > ct.max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "row logical size exceeds capped table max_bytes quota",

@@ -373,6 +373,18 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_best_index(
             unsafe { core::slice::from_raw_parts(a_constraint, n) }
         };
         let order_by = unsafe { order_by_slice(n_order_by, a_order_by) };
+        // Leave IN to SQLite so it can apply the RHS affinity and evaluate membership once
+        // per row. Separate equality probes can miss matches or yield the same row twice.
+        let mut filtered = None;
+        for (i, constraint) in constraints.iter().enumerate() {
+            if constraint.usable != 0
+                && constraint.op == SQLITE_INDEX_CONSTRAINT_EQ
+                && unsafe { crate::vtab::ffi::vtab_equality_needs_sqlite(p_info, i as c_int) }
+            {
+                filtered.get_or_insert_with(|| constraints.to_vec())[i].usable = 0;
+            }
+        }
+        let constraints = filtered.as_deref().unwrap_or(constraints);
         let matches_collation = |idx: usize, coll: ColCollation| unsafe {
             constraint_matches_col_collation(p_info, idx, coll)
         };

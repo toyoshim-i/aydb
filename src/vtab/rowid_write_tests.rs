@@ -193,19 +193,27 @@ fn statements(spec: &Spec, with_null_rowid: bool) -> Vec<String> {
     for mode in MODES {
         for body in [
             "INSERT {m} INTO {t}(rowid, k, v) VALUES(30, KEY30, 'x')",
-            "INSERT {m} INTO {t}(rowid, k, v) VALUES(10, KEY30, 'x')",
-            "INSERT {m} INTO {t}(rowid, k, v) VALUES(31, KEY32, 'x')",
-            "INSERT {m} INTO {t}(rowid, k, v) VALUES(30, KEY10, 'x')",
             "UPDATE {m} {t} SET rowid = 60 WHERE v = 'a'",
             "UPDATE {m} {t} SET rowid = 20 WHERE v = 'a'",
             "UPDATE {m} {t} SET rowid = 20, v = 'z' WHERE v = 'a'",
-            "UPDATE {m} {t} SET rowid = 61, k = KEY62 WHERE v = 'a'",
             "UPDATE {m} {t} SET rowid = 10 WHERE v = 'a'",
             "UPDATE {m} {t} SET rowid = 70 WHERE v = 'zz'",
             "UPDATE {m} {t} SET rowid = rowid + 1 WHERE v = 'a'",
             "UPDATE {m} {t} SET rowid = 21 WHERE v <> ''",
         ] {
             stmts.push(body.replace("{m}", mode));
+        }
+        // For integer aliases, conflicting assignments are covered by the
+        // rejection tests in tests/bug_repros.rs.
+        if !spec.alias {
+            for body in [
+                "INSERT {m} INTO {t}(rowid, k, v) VALUES(10, KEY30, 'x')",
+                "INSERT {m} INTO {t}(rowid, k, v) VALUES(31, KEY32, 'x')",
+                "INSERT {m} INTO {t}(rowid, k, v) VALUES(30, KEY10, 'x')",
+                "UPDATE {m} {t} SET rowid = 61, k = KEY62 WHERE v = 'a'",
+            ] {
+                stmts.push(body.replace("{m}", mode));
+            }
         }
         if with_null_rowid {
             stmts.push(format!(

@@ -210,6 +210,31 @@ pub fn parse_sqlite_numeric_str(s: &str) -> Option<Result<i64, f64>> {
     None
 }
 
+/// Applies the host SQLite's numeric affinity rule for embedded NULs.
+pub(super) fn sqlite_text_numeric(bytes: &[u8]) -> Option<Result<i64, f64>> {
+    static NUL_TERMINATES_NUMBER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mut number = bytes;
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        if *NUL_TERMINATES_NUMBER.get_or_init(|| {
+            // Probe native NUMERIC storage once. CAST accepts a numeric prefix
+            // even in releases that preserve this value as TEXT on insertion.
+            let probe = || -> io::Result<bool> {
+                use crate::vtab::{SqlValue, SqliteConnection};
+                let conn = SqliteConnection::open_in_memory()?;
+                conn.execute_batch(
+                    "CREATE TABLE probe(v NUMERIC); INSERT INTO probe VALUES(char(49,0,120));",
+                )?;
+                Ok(conn.query_all("SELECT typeof(v) FROM probe", &[])?
+                    == [vec![SqlValue::Text("integer".into())]])
+            };
+            probe().unwrap_or(false)
+        }) {
+            number = &bytes[..nul];
+        }
+    }
+    parse_sqlite_numeric_str(core::str::from_utf8(number).ok()?)
+}
+
 /// Formats an `f64` into SQLite's canonical text representation (`%.15g`) when coerced by
 /// `TEXT` affinity.
 #[inline]
@@ -694,27 +719,17 @@ pub(in crate::vtab) unsafe fn try_encode_sqlite_values_direct(
                     let slice = sqlite_value_text_bytes(vptr);
                     match aff {
                         ColumnAffinity::Integer | ColumnAffinity::Numeric => {
-                            if let Ok(s) = core::str::from_utf8(slice) {
-                                match parse_sqlite_numeric_str(s) {
-                                    Some(Ok(i_val)) => CoercedSlot::Int(i_val),
-                                    Some(Err(f_val)) => CoercedSlot::Float(f_val),
-                                    None => CoercedSlot::TextSlice(slice),
-                                }
-                            } else {
-                                CoercedSlot::TextSlice(slice)
+                            match sqlite_text_numeric(slice) {
+                                Some(Ok(i_val)) => CoercedSlot::Int(i_val),
+                                Some(Err(f_val)) => CoercedSlot::Float(f_val),
+                                None => CoercedSlot::TextSlice(slice),
                             }
                         }
-                        ColumnAffinity::Real => {
-                            if let Ok(s) = core::str::from_utf8(slice) {
-                                match parse_sqlite_numeric_str(s) {
-                                    Some(Ok(i_val)) => CoercedSlot::Float(i_val as f64),
-                                    Some(Err(f_val)) => CoercedSlot::Float(f_val),
-                                    None => CoercedSlot::TextSlice(slice),
-                                }
-                            } else {
-                                CoercedSlot::TextSlice(slice)
-                            }
-                        }
+                        ColumnAffinity::Real => match sqlite_text_numeric(slice) {
+                            Some(Ok(i_val)) => CoercedSlot::Float(i_val as f64),
+                            Some(Err(f_val)) => CoercedSlot::Float(f_val),
+                            None => CoercedSlot::TextSlice(slice),
+                        },
                         _ => CoercedSlot::TextSlice(slice),
                     }
                 }
@@ -904,18 +919,16 @@ pub(in crate::vtab) unsafe fn sqlite_value_to_key_bytes_with_schema(
                 let slice = sqlite_value_text_bytes(vptr);
                 match affinity {
                     ColumnAffinity::Integer | ColumnAffinity::Numeric | ColumnAffinity::Real => {
-                        if let Ok(s) = core::str::from_utf8(slice) {
-                            match parse_sqlite_numeric_str(s) {
-                                Some(Ok(i_val)) => return encode_i64_tagged_key(i_val).to_vec(),
-                                Some(Err(f_val)) => {
-                                    return if canonical_numeric {
-                                        encode_canonical_numeric_key_from_f64(f_val)
-                                    } else {
-                                        encode_f64_unified_key(f_val)
-                                    };
-                                }
-                                None => {}
+                        match sqlite_text_numeric(slice) {
+                            Some(Ok(i_val)) => return encode_i64_tagged_key(i_val).to_vec(),
+                            Some(Err(f_val)) => {
+                                return if canonical_numeric {
+                                    encode_canonical_numeric_key_from_f64(f_val)
+                                } else {
+                                    encode_f64_unified_key(f_val)
+                                };
                             }
+                            None => {}
                         }
                     }
                     _ => {}

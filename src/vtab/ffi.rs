@@ -349,6 +349,12 @@ unsafe extern "system" {
     ) -> *const c_char;
 
     pub fn sqlite3_value_type(pVal: *mut sqlite3_value) -> c_int;
+    #[cfg(not(windows))]
+    pub fn sqlite3_vtab_in(
+        pIdxInfo: *mut sqlite3_index_info,
+        iConstraint: c_int,
+        handle: c_int,
+    ) -> c_int;
     pub fn sqlite3_value_int64(pVal: *mut sqlite3_value) -> sqlite3_int64;
     pub fn sqlite3_value_double(pVal: *mut sqlite3_value) -> c_double;
     pub fn sqlite3_value_text(pVal: *mut sqlite3_value) -> *const c_uchar;
@@ -372,6 +378,39 @@ unsafe extern "system" {
     );
     pub fn sqlite3_result_error_toobig(pCtx: *mut sqlite3_context);
     pub fn sqlite3_result_error_code(pCtx: *mut sqlite3_context, errCode: c_int);
+}
+
+/// Whether SQLite exposes this constraint as an IN that can be processed all at once.
+///
+/// Older Windows system DLLs lack this API. Leave equality constraints to SQLite on
+/// those hosts because the planner cannot distinguish equality from IN.
+pub(super) unsafe fn vtab_equality_needs_sqlite(
+    info: *mut sqlite3_index_info,
+    constraint: c_int,
+) -> bool {
+    #[cfg(not(windows))]
+    unsafe {
+        sqlite3_vtab_in(info, constraint, -1) != 0
+    }
+    #[cfg(windows)]
+    {
+        type VtabIn = unsafe extern "system" fn(*mut sqlite3_index_info, c_int, c_int) -> c_int;
+        static VTAB_IN: std::sync::OnceLock<Option<VtabIn>> = std::sync::OnceLock::new();
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> Option<VtabIn>;
+        }
+        let vtab_in = VTAB_IN.get_or_init(|| unsafe {
+            let module = GetModuleHandleA(c"winsqlite3.dll".as_ptr());
+            if module.is_null() {
+                None
+            } else {
+                GetProcAddress(module, c"sqlite3_vtab_in".as_ptr())
+            }
+        });
+        vtab_in.is_none_or(|f| unsafe { f(info, constraint, -1) != 0 })
+    }
 }
 
 /// Reads a `sqlite3_value` UTF-8 text slice, calling `sqlite3_value_text` before

@@ -98,6 +98,8 @@ if let Some(damage) = &report.damage {
 
 ## Transactions, values, and limitations
 
+On Unix, the SQL adapter links against SQLite 3.38 or later for `sqlite3_vtab_in`. On Windows hosts whose system SQLite lacks that API, SQLite evaluates equality predicates after the adapter scan. This can make point and secondary-index lookups slower on those hosts.
+
 Use ordinary SQL `BEGIN`, `COMMIT`, `ROLLBACK`, and `SAVEPOINT` statements through `execute_batch`, with parameterized statements for application data. The wrappers use `SqlValue::{Null, Integer, Float, Text, Blob}` for bindings and results. `query_all` and statement `query` materialize results; bound the result size for large datasets. Follow Rust lifetimes and drop statements before their connection.
 
 The adapter implements column affinity and supported collations (`BINARY`, `NOCASE`, `RTRIM`), column `NOT NULL`/`UNIQUE`, and primary-key conflict handling. `UNIQUE` columns are checked through a persistent index, so the cost of a check does not grow with the table. It does not make every native SQLite table feature available: `CHECK`, `DEFAULT`, `AUTOINCREMENT`, per-column `ON CONFLICT`, comments in column definitions and table-level constraints are rejected. [Differences from SQLite tables](SQLITE_DIFFERENCES.md) lists every known difference, with what SQLite and the SQL standard do. `aydb` has not been released and reads no on-disk format written by an earlier build; a table without its persistent rowid mapping is refused at connect with `SQLITE_CORRUPT`. Use `indexes` for the adapter's supported secondary indexes. The [adapter chapter](../phase2/01_SQLITE_VTAB_ADAPTER.md) contains the detailed implementation and pushdown behavior.

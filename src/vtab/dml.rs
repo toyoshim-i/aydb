@@ -18,7 +18,7 @@ use crate::vtab::ffi::{
 use crate::vtab::lifecycle::STALE_VTAB_ERR;
 use crate::vtab::row_codec::{
     ColumnAffinity, KEY_TAG_INTEGER, decode_i64_tagged_key, encode_i64_tagged_key,
-    f64_to_exact_i64, parse_sqlite_numeric_str, sqlite_value_to_key_bytes_with_schema,
+    f64_to_exact_i64, sqlite_text_numeric, sqlite_value_to_key_bytes_with_schema,
     try_encode_sqlite_values_direct,
 };
 use crate::vtab::{AydbVTab, io_err_to_sqlite_rc, rowid_map};
@@ -101,9 +101,9 @@ fn extract_lossless_rowid(val: SqliteValueRef<'_>) -> Option<i64> {
             if slice.is_empty() {
                 return None;
             }
-            let s = core::str::from_utf8(slice).ok()?;
-            match parse_sqlite_numeric_str(s) {
+            match sqlite_text_numeric(slice) {
                 Some(Ok(i)) => Some(i),
+                Some(Err(f)) => f64_to_exact_i64(f),
                 _ => None,
             }
         }
@@ -523,16 +523,21 @@ fn resolve_upsert_rowid_plan(
             None => return Err(SQLITE_MISMATCH),
         }
     };
-    // `INTEGER PRIMARY KEY` is the rowid: a rowid without a key of its own sets the key
-    // (INSERT with a NULL key), and an UPDATE that leaves the key alone moves it. An explicit key
-    // wins over the rowid, as on a native table.
+    // xUpdate supplies both values without their SQL assignment order. Reject
+    // conflicting integer alias changes before touching any rows. Non-integer
+    // keys retain independent rowids.
     let alias_rowid = match new_rowid_req {
         Some(rowid) if vtab.pk_rowid_alias => {
-            if is_insert {
-                (pk_val_type == SQLITE_NULL).then_some(rowid)
+            let pk_rowid = extract_lossless_rowid(pk_val);
+            if (is_insert && pk_val_type == SQLITE_NULL)
+                || (!is_insert && pk_rowid == old_rowid_arg && pk_rowid.is_some())
+                || pk_rowid == Some(rowid)
+            {
+                Some(rowid)
+            } else if pk_rowid.is_some() {
+                return Err(SQLITE_MISMATCH);
             } else {
-                (pk_val_type == SQLITE_INTEGER && Some(pk_val.as_int64()) == old_rowid_arg)
-                    .then_some(rowid)
+                None
             }
         }
         _ => None,

@@ -34,6 +34,10 @@ The "Avoidable?" column is a judgement from the design, not a plan:
 
 ## Keys and rowids
 
+When a write supplies conflicting integer values for the same `INTEGER PRIMARY KEY` and its `rowid`, aydb rejects conflicts visible to `xUpdate`. SQLite passes the values without the original SQL assignment order. Use a single name for the integer key when inserting or moving a row. This does not change the independent rowids of aydb's non-integer keys.
+
+`INSERT ... RETURNING` can return `NULL` for an omitted primary key and `-1` for `rowid` even though aydb stored the allocated integer key correctly. SQLite's virtual table interface does not expose the assigned column values to the RETURNING expression.
+
 | Feature | SQL standard | Native SQLite | `aydb` | Avoidable? | Pinned by |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `AUTOINCREMENT` | Identity columns (`GENERATED ... AS IDENTITY`, SQL:2003) and sequence generators: values only move forward and are not reused after a delete, unless `CYCLE` is given; gaps are allowed | Keys are never reused, even after the largest one is deleted (`sqlite_sequence`) | **Refused.** `CREATE VIRTUAL TABLE` fails with "AUTOINCREMENT is not supported by aydb tables" for `INTEGER PRIMARY KEY AUTOINCREMENT` (and rejects `AUTOINCREMENT` on non-alias keys with `SQLITE_ERROR`). A table that already has `AUTOINCREMENT` connects, and `SELECT`, `DELETE`, `ALTER TABLE ... RENAME` and `DROP TABLE` work, but every `INSERT` and `UPDATE` fails. | **Format change.** The largest key ever used would have to be stored per table. | `ddl.rs` (unit tests), `check_tests.rs` |
