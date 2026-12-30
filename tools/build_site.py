@@ -170,7 +170,7 @@ figure.chart figcaption span { display: block; font-weight: 400;
 }
 """
 
-CHART_SCRIPT = """<script>
+CHART_SCRIPT_JS = """
 (() => {
   const tip = document.createElement("div");
   tip.className = "c-tip";
@@ -196,7 +196,13 @@ CHART_SCRIPT = """<script>
   document.addEventListener("focusout", hide);
   document.addEventListener("scroll", hide, true);
 })();
-</script>"""
+"""
+
+CHART_SCRIPT_SHA256 = base64.b64encode(
+    hashlib.sha256(CHART_SCRIPT_JS.encode("utf-8")).digest()
+).decode("ascii")
+
+CHART_SCRIPT = "<script>%s</script>" % CHART_SCRIPT_JS
 
 NAV_ITEMS = [
     ("overview", "Overview", "index.html"),
@@ -245,6 +251,9 @@ CSP_BASE_DIRECTIVES = (
 )
 
 CSP_DEFAULT = "script-src 'none'; " + CSP_BASE_DIRECTIVES
+CSP_CHART = (
+    "script-src 'sha256-%s'; " % CHART_SCRIPT_SHA256 + CSP_BASE_DIRECTIVES
+)
 CSP_MERMAID = (
     "script-src https://cdn.jsdelivr.net 'sha256-%s'; " % MERMAID_INIT_SHA256
     + CSP_BASE_DIRECTIVES
@@ -260,7 +269,12 @@ def page(title, body, root, current, extra_head=""):
         )
         for key, label, href in NAV_ITEMS
     )
-    csp = CSP_MERMAID if MERMAID_SCRIPT in extra_head else CSP_DEFAULT
+    if MERMAID_SCRIPT in extra_head:
+        csp = CSP_MERMAID
+    elif CHART_SCRIPT in body:
+        csp = CSP_CHART
+    else:
+        csp = CSP_DEFAULT
     return (
         "<!doctype html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
@@ -426,7 +440,7 @@ def build_markdown_pages(repo_root, out, repo_url, branch):
             title, body, root, "overview" if is_index else "docs",
             MERMAID_SCRIPT if uses_mermaid else "",
         )
-        target.write_text(html_text, encoding="utf-8")
+        target.write_text(html_text, encoding="utf-8", newline="\n")
         if not is_index:
             doc_pages.append((rewriter.site_path(repo_path), title))
 
@@ -443,7 +457,7 @@ def build_markdown_pages(repo_root, out, repo_url, branch):
     listing += "</ul>\n"
     (out / "docs").mkdir(exist_ok=True)
     (out / "docs" / "index.html").write_text(
-        page("Documentation", listing, "../", "docs"), encoding="utf-8")
+        page("Documentation", listing, "../", "docs"), encoding="utf-8", newline="\n")
 
 
 def status_banner(root):
@@ -1178,7 +1192,7 @@ def build_results(artifacts, out, meta, repo_url):
     body.append(CHART_SCRIPT)
     html_text = page("Test and benchmark results", "\n".join(body), "",
                      "results", "<style>{}</style>\n".format(CHART_CSS))
-    (out / "results.html").write_text(html_text, encoding="utf-8")
+    (out / "results.html").write_text(html_text, encoding="utf-8", newline="\n")
     write_svg_charts(data, out, sha)
 
 

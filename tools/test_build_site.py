@@ -161,6 +161,9 @@ class TestBuildSite(unittest.TestCase):
             results_html = (out / "results.html").read_text(encoding="utf-8")
             self.assertIn("771 passed, 0 failed, 0 ignored", results_html)
             self.assertIn("no result", results_html)
+            self.assertIn(f"&#x27;sha256-{build_site.CHART_SCRIPT_SHA256}&#x27;", results_html)
+            self.assertNotIn("script-src &#x27;none&#x27;", results_html)
+            self.assertNotIn("script-src &#x27;unsafe-inline&#x27;", results_html)
             for slug in ["speedtest", "ycsb-256", "ycsb-2048", "tpcb", "sstable", "scenarios"]:
                 svg_path = out / "charts" / f"{slug}.svg"
                 self.assertTrue(svg_path.is_file(), f"missing {svg_path}")
@@ -275,6 +278,11 @@ class TestBuildSite(unittest.TestCase):
         self.assertIn("https://cdn.jsdelivr.net", mermaid_html)
         self.assertIn(f"&#x27;sha256-{build_site.MERMAID_INIT_SHA256}&#x27;", mermaid_html)
         self.assertNotIn("script-src &#x27;unsafe-inline&#x27;", mermaid_html)
+
+        chart_html = build_site.page("Results", build_site.CHART_SCRIPT, "", "results")
+        self.assertIn(f"&#x27;sha256-{build_site.CHART_SCRIPT_SHA256}&#x27;", chart_html)
+        self.assertNotIn("script-src &#x27;none&#x27;", chart_html)
+        self.assertNotIn("script-src &#x27;unsafe-inline&#x27;", chart_html)
 
     def test_ensure_within_repo_rejects_escape(self):
         with tempfile.TemporaryDirectory() as tmp:
