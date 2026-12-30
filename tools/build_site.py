@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Build the static GitHub Pages site for aydb.
 
-The site has four parts:
+The site has six parts:
 
 * index.html: the repository README rendered to HTML.
 * docs/: the Markdown files under docs/ rendered to HTML, with the
   figures from docs/assets copied next to them.
+* waterfall.html & ci-history.json: Chromium-style time-series CI & Trybot
+  bot waterfall distinguishing code/test failures from infrastructure failures.
+* badges/*.svg: per-OS and formal verification status badges embedded by the
+  README.
 * results.html: test and benchmark results collected by the CI workflow,
   with bar charts rendered as plain HTML and CSS.
 * charts/*.svg: the SQLite comparison charts as images, embedded by the README.
@@ -26,6 +30,7 @@ import argparse
 import base64
 import hashlib
 import html
+import json
 import math
 import posixpath
 import re
@@ -58,15 +63,22 @@ MERMAID_SRI = "sha384-WmdflGW9aGfoBdHc4rRyWzYuAjEmDwMdGdiPNacbwfGKxBW/SO6guzuQ76
 
 CSS = """
 :root {
+  color-scheme: light dark;
   --bg: #ffffff; --fg: #1f2328; --muted: #59636e; --border: #d1d9e0;
   --accent: #0969da; --code-bg: #f6f8fa; --ok: #1a7f37; --bad: #cf222e;
   --warn: #9a6700; --row: #f6f8fa;
+  --infra: #8250df; --run: #0969da; --skip: #59636e;
+  --ok-bg: #dafbe1; --bad-bg: #ffebe9; --infra-bg: #fbefff;
+  --run-bg: #ddf4ff; --skip-bg: #f6f8fa;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --border: #3d444d;
     --accent: #4493f8; --code-bg: #151b23; --ok: #3fb950; --bad: #f85149;
     --warn: #d29922; --row: #151b23;
+    --infra: #bc8cff; --run: #58a6ff; --skip: #8b949e;
+    --ok-bg: #12261e; --bad-bg: #2d1418; --infra-bg: #241935;
+    --run-bg: #122338; --skip-bg: #161b22;
   }
 }
 * { box-sizing: border-box; }
@@ -110,14 +122,109 @@ th { background: var(--code-bg); }
 td.num { text-align: right; white-space: nowrap; }
 .ok { color: var(--ok); font-weight: 600; }
 .bad { color: var(--bad); font-weight: 600; }
+.infra { color: var(--infra); font-weight: 600; }
 .none { color: var(--muted); font-style: italic; }
 .meta { color: var(--muted); }
 .note { border: 1px solid var(--border); border-left: 4px solid var(--warn);
         border-radius: 6px; padding: 8px 16px; margin: 1em 0; }
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important; clip-path: inset(50%) !important;
+  overflow: hidden !important; width: 1px !important; height: 1px !important;
+  margin: -1px !important; padding: 0 !important; border: 0 !important;
+  white-space: nowrap !important;
+}
+.c-tip { position: fixed; z-index: 20; max-width: min(440px, 92vw);
+         padding: 6px 10px; border-radius: 6px; pointer-events: none;
+         background: var(--bg); color: var(--fg);
+         border: 1px solid var(--border); font-size: 0.8125em;
+         white-space: pre-line; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); }
 details { margin: 0.5em 0; }
 details > summary { cursor: pointer; font-weight: 600; }
 details details { margin-left: 1em; }
 pre.raw { max-height: 32em; overflow: auto; }
+"""
+
+WATERFALL_CSS = """
+main { max-width: 1180px; }
+.wf-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0 18px;
+             font-size: 0.875em; align-items: center; }
+.wf-pill { display: inline-flex; align-items: center; gap: 5px;
+           padding: 2px 8px; border-radius: 999px; font-weight: 600;
+           font-size: 0.8125em; border: 1px solid transparent;
+           white-space: nowrap; }
+.wf-pill.wf-pass { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+.wf-pill.wf-fail { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+.wf-pill.wf-infra { background: var(--infra-bg); color: var(--infra); border-color: var(--infra); }
+.wf-pill.wf-running { background: var(--run-bg); color: var(--run); border-color: var(--run); }
+.wf-pill.wf-cancelled, .wf-pill.wf-skipped, .wf-pill.wf-none {
+  background: var(--skip-bg); color: var(--skip); border-color: var(--border);
+}
+.wf-triage { border: 1px solid var(--border); border-left: 4px solid var(--infra);
+             border-radius: 6px; padding: 10px 16px; margin: 1em 0; }
+.wf-triage.has-fail { border-left-color: var(--bad); }
+.wf-triage.all-ok { border-left-color: var(--ok); }
+.wf-triage ul { margin: 6px 0 0; padding-left: 20px; }
+.wf-triage li { margin: 4px 0; }
+.wf-cards { display: grid; gap: 12px; margin: 1em 0 1.5em;
+            grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+.wf-card { border: 1px solid var(--border); border-radius: 8px;
+           padding: 12px 14px; background: var(--bg); }
+.wf-card:target { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wf-card-head { display: flex; justify-content: space-between;
+                align-items: center; gap: 8px; margin-bottom: 6px; }
+.wf-card-head h3 { margin: 0; font-size: 1em; }
+.wf-streak { font-size: 0.875em; margin: 4px 0; font-weight: 600; }
+.wf-counts { font-size: 0.8125em; color: var(--muted); margin: 2px 0 8px; }
+.wf-spark { display: flex; gap: 3px; flex-wrap: nowrap; align-items: center; }
+.wf-dot { display: inline-flex; align-items: center; justify-content: center;
+          min-inline-size: 20px; min-block-size: 20px; border-radius: 3px;
+          font-size: 0.72em; font-weight: 700; text-decoration: none;
+          border: 1px solid transparent; }
+.wf-wrap { overflow: auto; max-inline-size: 100%; max-block-size: 72vh;
+           border: 1px solid var(--border); border-radius: 6px;
+           margin: 1em 0 2em; container-type: inline-size; }
+.wf-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wf-table { border-collapse: separate; border-spacing: 0; width: 100%;
+            font-size: 0.875em; }
+.wf-table th, .wf-table td { border: 0; border-right: 1px solid var(--border);
+                             border-bottom: 1px solid var(--border);
+                             padding: 5px 8px; vertical-align: middle; }
+.wf-table thead th { position: sticky; top: 0; z-index: 3;
+                     background: var(--code-bg); white-space: nowrap;
+                     text-align: center; }
+.wf-table thead th:first-child { left: 0; z-index: 4; text-align: left; }
+.wf-table tbody th { position: sticky; left: 0; z-index: 2;
+                     background: var(--bg); font-weight: 400;
+                     min-inline-size: 230px; max-inline-size: 320px; }
+.wf-table tbody tr:nth-child(even) th { background: var(--row); }
+.wf-run-meta { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.wf-run-num { font-weight: 700; font-variant-numeric: tabular-nums; }
+.wf-time { font-size: 0.8em; color: var(--muted);
+           font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wf-subj { display: block; font-size: 0.8em; color: var(--muted);
+           white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+           max-inline-size: 290px; }
+.wf-table td { text-align: center; padding: 3px 4px; }
+.wf-cell { display: inline-flex; flex-direction: column; align-items: center;
+           justify-content: center; min-inline-size: 76px; min-block-size: 34px;
+           padding: 3px 6px; border-radius: 5px; text-decoration: none;
+           font-weight: 600; line-height: 1.2; border: 1px solid transparent; }
+.wf-cell:focus-visible, .wf-dot:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.wf-sub { font-size: 0.72em; font-weight: 400; max-inline-size: 96px;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-pass { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+.wf-fail { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+.wf-infra { background: var(--infra-bg); color: var(--infra); border-color: var(--infra); }
+.wf-running { background: var(--run-bg); color: var(--run); border-color: var(--run); }
+.wf-cancelled, .wf-skipped, .wf-none {
+  background: var(--skip-bg); color: var(--skip); border-color: var(--border);
+}
+@media (forced-colors: active) {
+  .wf-cell, .wf-dot, .wf-pill, .wf-card { border: 1px solid CanvasText; }
+  .wf-cell:focus-visible, .wf-dot:focus-visible { outline: 2px solid Highlight; }
+}
 """
 
 CHART_CSS = """
@@ -158,11 +265,6 @@ figure.chart figcaption span { display: block; font-weight: 400;
                 white-space: nowrap; }
 .c-ticks span.first { transform: none; }
 .c-ticks span.last { transform: translateX(-100%); }
-.c-tip { position: fixed; z-index: 10; max-width: min(420px, 92vw);
-         padding: 6px 10px; border-radius: 6px; pointer-events: none;
-         background: var(--bg); color: var(--fg);
-         border: 1px solid var(--border); font-size: 0.8125em;
-         white-space: pre-line; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25); }
 @media (max-width: 640px) {
   .c-row, .c-axis { grid-template-columns: minmax(0, 1fr); }
   .c-axis .c-label { display: none; }
@@ -178,7 +280,7 @@ CHART_SCRIPT_JS = """
   document.body.append(tip);
   const hide = () => { tip.hidden = true; };
   const show = (event) => {
-    const row = event.target.closest(".c-row[data-tip]");
+    const row = event.target.closest("[data-tip]");
     if (!row) { hide(); return; }
     tip.textContent = row.dataset.tip;
     tip.hidden = false;
@@ -206,6 +308,7 @@ CHART_SCRIPT = "<script>%s</script>" % CHART_SCRIPT_JS
 
 NAV_ITEMS = [
     ("overview", "Overview", "index.html"),
+    ("waterfall", "Waterfall", "waterfall.html"),
     ("results", "Results", "results.html"),
     ("docs", "Docs", "docs/index.html"),
 ]
@@ -265,7 +368,10 @@ def page(title, body, root, current, extra_head=""):
     path from the page to the site root ("" or "../" ...)."""
     nav = "".join(
         '<a href="{}{}"{}>{}</a>'.format(
-            root, href, ' class="current"' if key == current else "", label
+            root,
+            href,
+            ' class="current" aria-current="page"' if key == current else "",
+            label,
         )
         for key, label, href in NAV_ITEMS
     )
@@ -279,9 +385,10 @@ def page(title, body, root, current, extra_head=""):
         "<!doctype html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<meta name="color-scheme" content="light dark">\n'
         '<meta http-equiv="Content-Security-Policy" content="{}">\n'
         "<title>{}</title>\n<style>{}</style>\n{}</head>\n<body>\n"
-        '<nav class="site">{}</nav>\n<main>\n{}\n</main>\n</body>\n</html>\n'
+        '<nav class="site" aria-label="Primary">{}</nav>\n<main>\n{}\n</main>\n</body>\n</html>\n'
     ).format(esc(csp), esc(title), CSS, extra_head, nav, body)
 
 
@@ -462,9 +569,10 @@ def build_markdown_pages(repo_root, out, repo_url, branch):
 
 def status_banner(root):
     return (
-        '<p class="meta">Latest CI measurements: '
+        '<p class="meta">Latest CI: '
+        '<a href="{}waterfall.html">bot waterfall</a> &middot; '
         '<a href="{}results.html">test and benchmark results</a>.</p>\n'
-    ).format(root)
+    ).format(root, root)
 
 
 # --------------------------------------------------------------------------
@@ -1194,6 +1302,660 @@ def build_results(artifacts, out, meta, repo_url):
                      "results", "<style>{}</style>\n".format(CHART_CSS))
     (out / "results.html").write_text(html_text, encoding="utf-8", newline="\n")
     write_svg_charts(data, out, sha)
+    return data
+
+
+# --------------------------------------------------------------------------
+# Per-OS SVG badges and Chromium-style CI waterfall
+# --------------------------------------------------------------------------
+
+CI_BUILDERS = [
+    ("ci-test-windows", "Win Test", "test (windows-latest)"),
+    ("ci-test-linux", "Linux Test", "test (ubuntu-latest)"),
+    ("ci-test-macos", "macOS Test", "test (macos-latest)"),
+    ("ci-formal", "Formal", "formal (Lean 4)"),
+    ("ci-bench-windows", "Win Bench", "bench (windows-latest)"),
+    ("ci-bench-linux", "Linux Bench", "bench (ubuntu-latest)"),
+    ("ci-bench-macos", "macOS Bench", "bench (macos-latest)"),
+]
+
+TRYBOT_BUILDERS = [
+    ("trybot-windows", "Win Stress", "Test on windows-latest"),
+    ("trybot-linux", "Linux Stress", "Test on ubuntu-latest"),
+    ("trybot-macos", "macOS Stress", "Test on macos-latest"),
+    ("trybot-kani", "Kani", "Kani bounded verification on Linux"),
+]
+
+BADGE_GROUPS = [
+    ("ci-windows", "CI · Windows", "bot-windows", ("ci-test-windows", "ci-bench-windows"), "windows-latest"),
+    ("ci-linux", "CI · Linux", "bot-linux", ("ci-test-linux", "ci-bench-linux"), "ubuntu-latest"),
+    ("ci-macos", "CI · macOS", "bot-macos", ("ci-test-macos", "ci-bench-macos"), "macos-latest"),
+    ("ci-formal", "CI · Formal", "bot-formal", ("ci-formal",), None),
+]
+
+BADGE_STYLE = {
+    "pass": ("passing", "#1a7f37"),
+    "fail": ("failing", "#cf222e"),
+    "infra": ("infra", "#8250df"),
+    "running": ("running", "#0969da"),
+    "cancelled": ("cancelled", "#6e7781"),
+    "skipped": ("skipped", "#6e7781"),
+    "none": ("no result", "#6e7781"),
+}
+
+STATE_META = {
+    "pass": ("✓", "pass"),
+    "fail": ("✗", "fail"),
+    "infra": ("⚡", "infra"),
+    "running": ("●", "running"),
+    "cancelled": ("⊘", "cancelled"),
+    "skipped": ("–", "skipped"),
+    "none": ("–", "no result"),
+}
+
+
+def safe_http_url(url):
+    if not url:
+        return ""
+    try:
+        return validate_http_url(url, "link")
+    except ValueError:
+        return ""
+
+
+def _badge_text_width(text):
+    width = 0.0
+    for ch in text:
+        if ch in "ilI.,·|! ":
+            width += 4.0
+        elif ch in "MWmw@":
+            width += 8.6
+        else:
+            width += 6.4
+    return int(math.ceil(width)) + 12
+
+
+def render_badge_svg(label, state):
+    """Render a compact shields-style SVG status badge."""
+    status_text, color = BADGE_STYLE.get(state, BADGE_STYLE["none"])
+    left_w = _badge_text_width(label)
+    right_w = _badge_text_width(status_text)
+    total_w = left_w + right_w
+    left_x = left_w / 2.0
+    right_x = left_w + right_w / 2.0
+    aria = "{}: {}".format(label, status_text)
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="{tw}" height="20" '
+        'viewBox="0 0 {tw} 20" role="img" aria-label="{aria}"><title>{aria}</title>'
+        '<linearGradient id="s" x2="0" y2="100%">'
+        '<stop offset="0" stop-color="#bbb" stop-opacity=".1"/>'
+        '<stop offset="1" stop-opacity=".1"/></linearGradient>'
+        '<clipPath id="r"><rect width="{tw}" height="20" rx="3" fill="#fff"/></clipPath>'
+        '<g clip-path="url(#r)">'
+        '<rect width="{lw}" height="20" fill="#555"/>'
+        '<rect x="{lw}" width="{rw}" height="20" fill="{color}"/>'
+        '<rect width="{tw}" height="20" fill="url(#s)"/></g>'
+        '<g fill="#fff" text-anchor="middle" '
+        'font-family="Verdana,Geneva,DejaVu Sans,sans-serif" '
+        'text-rendering="geometricPrecision" font-size="11">'
+        '<text aria-hidden="true" x="{lx:.1f}" y="15" fill="#010101" fill-opacity=".3">{label}</text>'
+        '<text x="{lx:.1f}" y="14" fill="#fff">{label}</text>'
+        '<text aria-hidden="true" x="{rx:.1f}" y="15" fill="#010101" fill-opacity=".3">{status}</text>'
+        '<text x="{rx:.1f}" y="14" fill="#fff">{status}</text>'
+        "</g></svg>\n"
+    ).format(
+        tw=total_w,
+        lw=left_w,
+        rw=right_w,
+        color=color,
+        lx=left_x,
+        rx=right_x,
+        aria=esc(aria),
+        label=esc(label),
+        status=esc(status_text),
+    )
+
+
+def combine_states(states):
+    """Combine multiple job states for one OS badge (code fail > infra > running > pass)."""
+    present = [s for s in states if s and s != "none"]
+    if not present:
+        return "none"
+    if "fail" in present:
+        return "fail"
+    if "infra" in present:
+        return "infra"
+    if "running" in present:
+        return "running"
+    if "pass" in present:
+        return "pass"
+    if "cancelled" in present:
+        return "cancelled"
+    if "skipped" in present:
+        return "skipped"
+    return "none"
+
+
+def artifact_state_for_os(entry):
+    """Fallback OS badge state derived from downloaded artifacts when history JSON is absent."""
+    if not entry:
+        return "none"
+    states = []
+    test_status = entry.get("test_status")
+    if test_status:
+        states.append("fail" if any(code != 0 for code in test_status.values()) else "pass")
+    elif entry.get("test_dir"):
+        states.append("fail")
+    bench_status = entry.get("status") or {}
+    if bench_status:
+        states.append("fail" if any(code != 0 for code, _ in bench_status.values()) else "pass")
+    elif entry.get("bench_dir"):
+        states.append("fail")
+    return combine_states(states)
+
+
+def latest_state_for_builder(runs, bot_id):
+    """Return (state, run, job) for the most recent run where `bot_id` executed."""
+    for run in runs:
+        job = (run.get("jobs") or {}).get(bot_id)
+        if job and job.get("state") not in (None, "", "none", "skipped"):
+            return job["state"], run, job
+    return "none", None, None
+
+
+def compute_badge_states(history, artifacts_data):
+    """Compute {badge_slug: state} for all README per-OS and formal badges."""
+    ci_runs = (history or {}).get("ci_runs") or []
+    result = {}
+    for slug, _label, _anchor, bot_ids, os_name in BADGE_GROUPS:
+        if ci_runs:
+            latest_run = ci_runs[0]
+            latest_jobs = latest_run.get("jobs") or {}
+            states = []
+            for bot_id in bot_ids:
+                job = latest_jobs.get(bot_id)
+                st = job.get("state") if job else None
+                if not st or st in ("none", "skipped"):
+                    st, _, _ = latest_state_for_builder(ci_runs, bot_id)
+                states.append(st)
+            result[slug] = combine_states(states)
+        elif os_name and artifacts_data and os_name in artifacts_data:
+            result[slug] = artifact_state_for_os(artifacts_data[os_name])
+        else:
+            result[slug] = "none"
+    return result
+
+
+def write_badges(out, history, artifacts_data):
+    """Write standalone per-OS and Formal SVG badges to `out/badges/`."""
+    states = compute_badge_states(history, artifacts_data)
+    badge_dir = out / "badges"
+    badge_dir.mkdir(exist_ok=True)
+    for slug, label, _anchor, _bot_ids, _os_name in BADGE_GROUPS:
+        state = states.get(slug, "none")
+        (badge_dir / (slug + ".svg")).write_text(
+            render_badge_svg(label, state), encoding="utf-8", newline="\n"
+        )
+    return states
+
+
+def builder_streak_stats(runs, bot_id):
+    """Compute latest state, consecutive streak, recent counts, and sparkline items."""
+    observed = []
+    for run in runs:
+        job = (run.get("jobs") or {}).get(bot_id)
+        if not job or job.get("state") in (None, "", "none", "skipped"):
+            continue
+        observed.append((run, job))
+    if not observed:
+        return {
+            "latest_state": "none",
+            "latest_run": None,
+            "latest_job": None,
+            "streak_state": "none",
+            "streak_count": 0,
+            "counts": {"pass": 0, "fail": 0, "infra": 0, "other": 0},
+            "recent_non_pass": 0,
+            "total": 0,
+            "spark": [],
+        }
+    latest_run, latest_job = observed[0]
+    latest_state = latest_job["state"]
+    streak = 0
+    for _run, job in observed:
+        if job["state"] == latest_state:
+            streak += 1
+        else:
+            break
+    counts = {"pass": 0, "fail": 0, "infra": 0, "other": 0}
+    for _run, job in observed:
+        st = job["state"]
+        if st in ("pass", "fail", "infra"):
+            counts[st] += 1
+        else:
+            counts["other"] += 1
+    recent_non_pass = sum(
+        1 for _run, job in observed[:5] if job["state"] in ("fail", "infra")
+    )
+    # Sparkline shows oldest -> newest across up to the 10 most recent observed runs.
+    spark = list(reversed(observed[:10]))
+    return {
+        "latest_state": latest_state,
+        "latest_run": latest_run,
+        "latest_job": latest_job,
+        "streak_state": latest_state,
+        "streak_count": streak,
+        "counts": counts,
+        "recent_non_pass": recent_non_pass,
+        "total": len(observed),
+        "spark": spark,
+    }
+
+
+def format_duration(seconds):
+    if seconds is None:
+        return ""
+    seconds = max(int(seconds), 0)
+    if seconds < 60:
+        return "{}s".format(seconds)
+    mins, rem = divmod(seconds, 60)
+    if mins < 60:
+        return "{}m".format(mins) if rem < 10 else "{}m{}s".format(mins, rem)
+    hours, mins = divmod(mins, 60)
+    return "{}h{}m".format(hours, mins)
+
+
+def short_timestamp(ts):
+    if not ts:
+        return ""
+    # "2026-12-30T09:08:48Z" -> "2026-12-30 09:08Z"
+    return ts[:16].replace("T", " ") + ("Z" if ts.endswith("Z") else "")
+
+
+def short_cell_sublabel(job):
+    state = job.get("state") or "none"
+    reason = (job.get("reason") or "").strip()
+    if state == "pass":
+        return format_duration(job.get("duration_s"))
+    if state == "infra":
+        if "not acquired" in reason.lower():
+            return "no runner"
+        return reason[:14] if reason else "infra"
+    if state == "fail":
+        return reason[:14] if reason else "fail"
+    if state == "running":
+        return reason[:10] if reason else "running"
+    if state == "cancelled":
+        return "cancel"
+    return ""
+
+
+def job_tooltip(full_name, run, job):
+    state = job.get("state") or "none"
+    lines = [
+        "{} — {}".format(full_name, STATE_META.get(state, ("–", state))[1]),
+        "Run #{} ({}) · {}".format(
+            run.get("run_number") or "?",
+            (run.get("sha") or "")[:7] or "unknown",
+            short_timestamp(run.get("created_at")),
+        ),
+    ]
+    if run.get("commit_title"):
+        lines.append(run["commit_title"][:120])
+    detail = job.get("detail") or job.get("reason")
+    if detail and detail not in ("passed", state):
+        lines.append("Detail: {}".format(detail[:200]))
+    dur = format_duration(job.get("duration_s"))
+    if dur:
+        lines.append("Duration: {}".format(dur))
+    if job.get("runner"):
+        lines.append("Runner: {}".format(job["runner"]))
+    return "\n".join(lines)
+
+
+def render_waterfall_table(heading_id, caption, runs, builders, repo_url):
+    if not runs:
+        return '<p class="none">No recorded runs yet.</p>'
+    parts = [
+        '<div class="wf-wrap" tabindex="0" role="region" aria-labelledby="{}">'.format(
+            esc(heading_id)
+        ),
+        '<table class="wf-table">',
+        '<caption class="visually-hidden">{}</caption>'.format(esc(caption)),
+        "<thead><tr>",
+        '<th scope="col">Run / Commit</th>',
+    ]
+    for _bot_id, short_label, full_name in builders:
+        parts.append('<th scope="col" title="{}">{}</th>'.format(
+            esc(full_name), esc(short_label)
+        ))
+    parts.append("</tr></thead><tbody>")
+
+    for run in runs:
+        run_num = run.get("run_number")
+        run_url = safe_http_url(run.get("url") or "")
+        sha = run.get("sha") or ""
+        short_sha = sha[:7] if sha else "unknown"
+        commit_url = (
+            "{}/commit/{}".format(repo_url, sha) if sha and repo_url else ""
+        )
+        run_label = "#{}".format(run_num) if run_num is not None else "run"
+        run_link = (
+            '<a class="wf-run-num" href="{}">{}</a>'.format(esc(run_url), esc(run_label))
+            if run_url
+            else '<span class="wf-run-num">{}</span>'.format(esc(run_label))
+        )
+        sha_link = (
+            '<a href="{}"><code>{}</code></a>'.format(esc(commit_url), esc(short_sha))
+            if commit_url
+            else "<code>{}</code>".format(esc(short_sha))
+        )
+        ts = short_timestamp(run.get("created_at"))
+        subj = run.get("commit_title") or ""
+        jobs = run.get("jobs") or {}
+        wf_fail_badge = ""
+        if not jobs and run.get("conclusion") in ("failure", "startup_failure"):
+            wf_fail_badge = (
+                ' <span class="wf-pill wf-fail">'
+                '<span aria-hidden="true">✗</span>workflow</span>'
+            )
+        parts.append(
+            '<tr><th scope="row"><div class="wf-run-meta">{} {} '
+            '<span class="wf-time">{}</span>{}</div>{}</th>'.format(
+                run_link,
+                sha_link,
+                esc(ts),
+                wf_fail_badge,
+                '<span class="wf-subj" title="{0}">{0}</span>'.format(esc(subj))
+                if subj
+                else "",
+            )
+        )
+        for bot_id, _short_label, full_name in builders:
+            job = jobs.get(bot_id)
+            if not job:
+                parts.append(
+                    '<td><span class="wf-cell wf-none" aria-label="{}: no result">–</span></td>'.format(
+                        esc(full_name)
+                    )
+                )
+                continue
+            state = job.get("state") or "none"
+            sym, state_name = STATE_META.get(state, ("–", state))
+            sub = short_cell_sublabel(job)
+            tip = job_tooltip(full_name, run, job)
+            job_url = safe_http_url(job.get("url") or "") or run_url
+            aria = "{}: {} (run #{}{})".format(
+                full_name,
+                state_name,
+                run_num or "?",
+                ", " + sub if sub else "",
+            )
+            inner = '<span aria-hidden="true">{}</span>{}'.format(
+                esc(sym),
+                '<span class="wf-sub">{}</span>'.format(esc(sub)) if sub else "",
+            )
+            if job_url:
+                parts.append(
+                    '<td><a class="wf-cell wf-{}" href="{}" data-tip="{}" aria-label="{}">{}</a></td>'.format(
+                        esc(state), esc(job_url), esc(tip), esc(aria), inner
+                    )
+                )
+            else:
+                parts.append(
+                    '<td><span class="wf-cell wf-{}" tabindex="0" data-tip="{}" aria-label="{}">{}</span></td>'.format(
+                        esc(state), esc(tip), esc(aria), inner
+                    )
+                )
+        parts.append("</tr>")
+
+    parts.append("</tbody></table></div>")
+    return "".join(parts)
+
+
+def render_bot_health_cards(ci_runs, trybot_runs, badge_states):
+    """Render summary health cards (with #bot-* anchors matching README badges)."""
+    cards = ['<div class="wf-cards">']
+    for slug, label, anchor, bot_ids, _os_name in BADGE_GROUPS:
+        primary_bot = bot_ids[0]
+        stats = builder_streak_stats(ci_runs, primary_bot)
+        combined = badge_states.get(slug, "none")
+        sym, state_name = STATE_META.get(combined, ("–", combined))
+        badge_text = BADGE_STYLE.get(combined, BADGE_STYLE["none"])[0]
+        streak_text = (
+            "{} consecutive {}".format(stats["streak_count"], stats["streak_state"])
+            if stats["streak_count"]
+            else "no recorded runs"
+        )
+        counts = stats["counts"]
+        counts_text = "{} pass · {} fail · {} infra ({} runs)".format(
+            counts["pass"], counts["fail"], counts["infra"], stats["total"]
+        )
+        spark_parts = []
+        for run, job in stats["spark"]:
+            st = job["state"]
+            s_sym, s_name = STATE_META.get(st, ("–", st))
+            j_url = safe_http_url(job.get("url") or "") or safe_http_url(run.get("url") or "")
+            tip = job_tooltip(label, run, job)
+            aria = "{} run #{}: {}".format(label, run.get("run_number") or "?", s_name)
+            if j_url:
+                spark_parts.append(
+                    '<a class="wf-dot wf-{}" href="{}" data-tip="{}" aria-label="{}">{}</a>'.format(
+                        esc(st), esc(j_url), esc(tip), esc(aria), esc(s_sym)
+                    )
+                )
+            else:
+                spark_parts.append(
+                    '<span class="wf-dot wf-{}" tabindex="0" data-tip="{}" aria-label="{}">{}</span>'.format(
+                        esc(st), esc(tip), esc(aria), esc(s_sym)
+                    )
+                )
+        streak_cls = (
+            "bad" if stats["streak_state"] == "fail"
+            else "infra" if stats["streak_state"] == "infra"
+            else "ok" if stats["streak_state"] == "pass"
+            else "meta"
+        )
+        cards.append(
+            '<section class="wf-card" id="{}">'
+            '<div class="wf-card-head"><h3>{}</h3>'
+            '<span class="wf-pill wf-{}"><span aria-hidden="true">{}</span>{}</span></div>'
+            '<div class="wf-streak {}">{}</div>'
+            '<div class="wf-counts">{}</div>'
+            '<div class="wf-spark" aria-label="Recent runs (oldest to newest)">{}</div>'
+            "</section>".format(
+                esc(anchor),
+                esc(label),
+                esc(combined),
+                esc(sym),
+                esc(badge_text),
+                streak_cls,
+                esc(streak_text),
+                esc(counts_text),
+                "".join(spark_parts) if spark_parts else '<span class="none">no history</span>',
+            )
+        )
+
+    # Also summarize Trybot health across all trybot builders.
+    if trybot_runs:
+        tb_states = [
+            builder_streak_stats(trybot_runs, bid)["latest_state"]
+            for bid, _, _ in TRYBOT_BUILDERS
+        ]
+        tb_combined = combine_states(tb_states)
+        sym, _ = STATE_META.get(tb_combined, ("–", tb_combined))
+        badge_text = BADGE_STYLE.get(tb_combined, BADGE_STYLE["none"])[0]
+        kani_stats = builder_streak_stats(trybot_runs, "trybot-kani")
+        cards.append(
+            '<section class="wf-card" id="bot-trybot">'
+            '<div class="wf-card-head"><h3>Trybot · Weekly</h3>'
+            '<span class="wf-pill wf-{}"><span aria-hidden="true">{}</span>{}</span></div>'
+            '<div class="wf-streak meta">{} recorded runs</div>'
+            '<div class="wf-counts">Kani: {} ({} streak)</div>'
+            '<div class="wf-counts"><a href="#wf-trybot-heading">Jump to Trybot grid</a></div>'
+            "</section>".format(
+                esc(tb_combined),
+                esc(sym),
+                esc(badge_text),
+                len(trybot_runs),
+                esc(kani_stats["latest_state"]),
+                kani_stats["streak_count"],
+            )
+        )
+    cards.append("</div>")
+    return "".join(cards)
+
+
+def render_triage_box(ci_runs, trybot_runs):
+    """Highlight builders currently failing, hitting infra issues, or flaky in recent runs."""
+    items = []
+    has_code_fail = False
+    for label_prefix, runs, builders in (
+        ("CI", ci_runs, CI_BUILDERS),
+        ("Trybot", trybot_runs, TRYBOT_BUILDERS),
+    ):
+        for bot_id, _short, full_name in builders:
+            stats = builder_streak_stats(runs, bot_id)
+            st = stats["latest_state"]
+            if st in ("fail", "infra") or stats["recent_non_pass"] >= 2:
+                if st == "fail":
+                    has_code_fail = True
+                run = stats["latest_run"]
+                job = stats["latest_job"]
+                sym, st_label = STATE_META.get(st, ("–", st))
+                detail = (job.get("detail") or job.get("reason") or "") if job else ""
+                url = safe_http_url((job or {}).get("url") or (run or {}).get("url") or "")
+                streak_note = (
+                    "{} consecutive {}".format(stats["streak_count"], st_label)
+                    if st in ("fail", "infra")
+                    else "{}/5 recent non-pass".format(stats["recent_non_pass"])
+                )
+                link = (
+                    '<a href="{}">{} · {}</a>'.format(
+                        esc(url), esc(label_prefix), esc(full_name)
+                    )
+                    if url
+                    else "{} · {}".format(esc(label_prefix), esc(full_name))
+                )
+                items.append(
+                    '<li><span class="wf-pill wf-{}"><span aria-hidden="true">{}</span>{}</span> '
+                    "{} — <strong>{}</strong>{}</li>".format(
+                        esc(st),
+                        esc(sym),
+                        esc(st_label.upper()),
+                        link,
+                        esc(streak_note),
+                        " ({})".format(esc(detail[:140])) if detail else "",
+                    )
+                )
+    if not items:
+        return (
+            '<div class="wf-triage all-ok">'
+            "<strong>All tracked builders are healthy</strong> — no active code or "
+            "infrastructure failures.</div>"
+        )
+    cls = "wf-triage has-fail" if has_code_fail else "wf-triage"
+    return (
+        '<div class="{}"><strong>Needs attention (active or repeated failures)</strong>'
+        "<ul>{}</ul></div>".format(cls, "".join(items))
+    )
+
+
+def build_waterfall(out, history, artifacts_data, meta, repo_url):
+    """Build `waterfall.html`, `ci-history.json`, and `badges/*.svg`."""
+    repo_url = validate_http_url(repo_url, "repository")
+    badge_states = write_badges(out, history, artifacts_data)
+    if history is not None:
+        (out / "ci-history.json").write_text(
+            json.dumps(history, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    ci_runs = (history or {}).get("ci_runs") or []
+    trybot_runs = (history or {}).get("trybot_runs") or []
+    sha = meta.get("sha") or ""
+    short = sha[:7] if sha else "unknown"
+    commit = (
+        '<a href="{}/commit/{}"><code>{}</code></a>'.format(
+            esc(repo_url), esc(sha), esc(short)
+        )
+        if sha and repo_url
+        else esc(short)
+    )
+    ts = (history or {}).get("generated_at") or meta.get("timestamp") or "unknown"
+    legend = (
+        '<div class="wf-legend" aria-label="Status legend">'
+        '<span class="wf-pill wf-pass"><span aria-hidden="true">✓</span>Pass</span>'
+        '<span class="wf-pill wf-fail"><span aria-hidden="true">✗</span>Code / Test Failure</span>'
+        '<span class="wf-pill wf-infra"><span aria-hidden="true">⚡</span>Infra Failure (runner / setup)</span>'
+        '<span class="wf-pill wf-running"><span aria-hidden="true">●</span>Running</span>'
+        '<span class="wf-pill wf-cancelled"><span aria-hidden="true">⊘</span>Cancelled</span>'
+        '<span class="wf-pill wf-none"><span aria-hidden="true">–</span>Skipped / No data</span>'
+        "</div>"
+    )
+    body = [
+        "<h1>CI Bot Waterfall</h1>",
+        '<p class="meta">Latest commit: {} &middot; Updated: {} &middot; '
+        'Tracked: {} CI runs, {} Trybot runs &middot; '
+        '<a href="results.html">Latest detailed results</a>{}</p>'.format(
+            commit,
+            esc(ts),
+            len(ci_runs),
+            len(trybot_runs),
+            ' &middot; <a href="ci-history.json">JSON history</a>'
+            if history is not None
+            else "",
+        ),
+        legend,
+    ]
+    if not ci_runs and not trybot_runs:
+        body.append(
+            '<div class="note"><p>No CI workflow history was supplied to this site build. '
+            "Run <code>tools/collect_ci_history.py</code> and pass <code>--history</code> "
+            "to populate the time-series waterfall.</p></div>"
+        )
+    else:
+        body.append(render_triage_box(ci_runs, trybot_runs))
+        body.append("<h2>Current bot health</h2>")
+        body.append(render_bot_health_cards(ci_runs, trybot_runs, badge_states))
+        body.append('<h2 id="wf-ci-heading">Main CI waterfall (<code>ci.yml</code>)</h2>')
+        body.append(
+            '<p class="meta">Newest builds at top. Hover or focus any tile for details; '
+            "click to open the exact GitHub Actions job log. Purple tiles isolate runner "
+            "capacity or provisioning failures from red code/test regressions.</p>"
+        )
+        body.append(
+            render_waterfall_table(
+                "wf-ci-heading",
+                "Main CI waterfall across Windows, Linux, macOS, and Lean 4 formal verification",
+                ci_runs,
+                CI_BUILDERS,
+                repo_url,
+            )
+        )
+        body.append(
+            '<h2 id="wf-trybot-heading">Weekly Trybot &amp; Kani waterfall (<code>trybot.yml</code>)</h2>'
+        )
+        body.append(
+            render_waterfall_table(
+                "wf-trybot-heading",
+                "Weekly Trybot stress tests and Kani bounded verification waterfall",
+                trybot_runs,
+                TRYBOT_BUILDERS,
+                repo_url,
+            )
+        )
+
+    body.append(CHART_SCRIPT)
+    html_text = page(
+        "CI Bot Waterfall",
+        "\n".join(body),
+        "",
+        "waterfall",
+        "<style>{}</style>\n".format(WATERFALL_CSS),
+    )
+    (out / "waterfall.html").write_text(html_text, encoding="utf-8", newline="\n")
+    return badge_states
 
 
 # --------------------------------------------------------------------------
@@ -1208,6 +1970,8 @@ def main(argv=None):
                         help="repository root (README.md and docs/)")
     parser.add_argument("--out", required=True, type=Path,
                         help="output directory (recreated)")
+    parser.add_argument("--history", default=None, type=Path,
+                        help="optional ci-history.json produced by collect_ci_history.py")
     parser.add_argument("--sha", default="", help="commit SHA")
     parser.add_argument("--run-url", default="", help="workflow run URL")
     parser.add_argument("--timestamp", default="", help="build timestamp")
@@ -1234,6 +1998,9 @@ def main(argv=None):
                 out))
     repo_url = validate_http_url(args.repo_url.rstrip("/"), "--repo-url")
     validate_http_url(args.run_url, "--run-url")
+    history = None
+    if args.history is not None and args.history.is_file():
+        history = json.loads(args.history.read_text(encoding="utf-8"))
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -1241,7 +2008,8 @@ def main(argv=None):
     build_markdown_pages(repo_root, out, repo_url, args.branch)
     meta = {"sha": args.sha, "run_url": args.run_url,
             "timestamp": args.timestamp}
-    build_results(artifacts, out, meta, repo_url)
+    artifacts_data = build_results(artifacts, out, meta, repo_url)
+    build_waterfall(out, history, artifacts_data, meta, repo_url)
     (out / ".nojekyll").write_text("", encoding="utf-8")
     print("site written to {}".format(out))
     return 0

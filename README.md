@@ -2,9 +2,12 @@
 
 **Windows/SMB-Optimized Embedded Storage Engine & Lightweight SQL Runtime in Zero-Dependency Rust**
 
-[![CI](https://github.com/toyoshim-i/aydb/actions/workflows/ci.yml/badge.svg)](https://github.com/toyoshim-i/aydb/actions/workflows/ci.yml)
+[![CI Windows](https://toyoshim-i.github.io/aydb/badges/ci-windows.svg)](https://toyoshim-i.github.io/aydb/waterfall.html#bot-windows)
+[![CI Linux](https://toyoshim-i.github.io/aydb/badges/ci-linux.svg)](https://toyoshim-i.github.io/aydb/waterfall.html#bot-linux)
+[![CI macOS](https://toyoshim-i.github.io/aydb/badges/ci-macos.svg)](https://toyoshim-i.github.io/aydb/waterfall.html#bot-macos)
+[![CI Formal](https://toyoshim-i.github.io/aydb/badges/ci-formal.svg)](https://toyoshim-i.github.io/aydb/waterfall.html#bot-formal)
 
-Rendered documentation: <https://toyoshim-i.github.io/aydb/>. Latest CI test and benchmark results: <https://toyoshim-i.github.io/aydb/results.html>.
+Rendered documentation: <https://toyoshim-i.github.io/aydb/>. CI waterfall & history: <https://toyoshim-i.github.io/aydb/waterfall.html>. Latest test and benchmark results: <https://toyoshim-i.github.io/aydb/results.html>.
 
 `aydb` is an embedded storage engine designed from first principles to unify two workloads that traditionally conflict in desktop and edge applications:
 1. **High-Frequency ACID State & Configuration Updates:** Small records (tens to hundreds of bytes) requiring durability on commit return (a device flush shared by concurrent commits) without flushing multi-megabyte buffered cache pages or stalling on random B-Tree page writes.

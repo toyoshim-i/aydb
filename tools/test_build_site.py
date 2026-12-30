@@ -294,6 +294,144 @@ class TestBuildSite(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_site._ensure_within_repo(outside, repo.resolve())
 
+    def test_badges_and_waterfall_distinguish_infra_and_streaks(self):
+        history = {
+            "schema": 1,
+            "repo": "org/repo",
+            "branch": "main",
+            "generated_at": "2026-12-30T09:40:00Z",
+            "ci_runs": [
+                {
+                    "id": 24,
+                    "run_number": 24,
+                    "sha": "a7c9be61234567",
+                    "commit_title": "test(meta): rotate standby slot",
+                    "status": "completed",
+                    "created_at": "2026-12-30T09:08:48Z",
+                    "url": "https://github.com/org/repo/actions/runs/24",
+                    "jobs": {
+                        "ci-test-windows": {
+                            "state": "pass",
+                            "duration_s": 586,
+                            "url": "https://github.com/org/repo/actions/runs/24/job/1",
+                        },
+                        "ci-bench-windows": {"state": "pass", "duration_s": 895},
+                        "ci-test-linux": {"state": "pass", "duration_s": 191},
+                        "ci-bench-linux": {"state": "pass", "duration_s": 226},
+                        "ci-test-macos": {
+                            "state": "infra",
+                            "reason": "runner not acquired",
+                            "detail": "The job was not acquired by Runner of type hosted",
+                            "duration_s": 900,
+                            "url": "javascript:alert(1)",
+                        },
+                        "ci-bench-macos": {"state": "pass", "duration_s": 338},
+                        "ci-formal": {"state": "pass", "duration_s": 80},
+                    },
+                },
+                {
+                    "id": 23,
+                    "run_number": 23,
+                    "sha": "8eb174a1234567",
+                    "commit_title": "fix(pal): remove loop",
+                    "status": "completed",
+                    "created_at": "2026-12-30T07:58:19Z",
+                    "url": "https://github.com/org/repo/actions/runs/23",
+                    "jobs": {
+                        "ci-test-windows": {"state": "pass", "duration_s": 543},
+                        "ci-test-linux": {
+                            "state": "fail",
+                            "reason": "Tests",
+                            "detail": "failed step(s): Tests",
+                        },
+                        "ci-test-macos": {"state": "infra", "reason": "runner not acquired"},
+                        "ci-formal": {"state": "pass", "duration_s": 74},
+                    },
+                },
+            ],
+            "trybot_runs": [
+                {
+                    "id": 5,
+                    "run_number": 5,
+                    "sha": "f1984f91234567",
+                    "commit_title": "weekly trybot",
+                    "status": "completed",
+                    "created_at": "2026-12-27T11:00:20Z",
+                    "url": "https://github.com/org/repo/actions/runs/5",
+                    "jobs": {
+                        "trybot-windows": {"state": "pass", "duration_s": 600},
+                        "trybot-linux": {"state": "fail", "reason": "Regression tests"},
+                        "trybot-macos": {"state": "infra", "reason": "runner not acquired"},
+                        "trybot-kani": {"state": "pass", "duration_s": 900},
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            out.mkdir()
+            meta = {
+                "sha": "a7c9be61234567",
+                "run_url": "https://github.com/org/repo/actions/runs/24",
+                "timestamp": "2026-12-30T09:40:00Z",
+            }
+            states = build_site.build_waterfall(
+                out, history, None, meta, "https://github.com/org/repo"
+            )
+
+            self.assertEqual(states["ci-windows"], "pass")
+            self.assertEqual(states["ci-linux"], "pass")
+            self.assertEqual(states["ci-macos"], "infra")
+            self.assertEqual(states["ci-formal"], "pass")
+
+            # Verify per-OS SVG badges exist with distinct colors and accessible labels.
+            win_svg = (out / "badges" / "ci-windows.svg").read_text(encoding="utf-8")
+            mac_svg = (out / "badges" / "ci-macos.svg").read_text(encoding="utf-8")
+            self.assertIn("CI · Windows: passing", win_svg)
+            self.assertIn("#1a7f37", win_svg)
+            self.assertIn("CI · macOS: infra", mac_svg)
+            self.assertIn("#8250df", mac_svg)
+            self.assertIn('font-size="11"', mac_svg)
+            self.assertIn('y="14"', mac_svg)
+
+            # Verify waterfall HTML, streak detection, CSP, dark-mode meta, and URL sanitization.
+            wf_html = (out / "waterfall.html").read_text(encoding="utf-8")
+            self.assertIn('<meta name="color-scheme" content="light dark">', wf_html)
+            self.assertIn(f"&#x27;sha256-{build_site.CHART_SCRIPT_SHA256}&#x27;", wf_html)
+            self.assertNotIn("javascript:alert(1)", wf_html)
+            self.assertIn("2 consecutive infra", wf_html)
+            self.assertIn('id="bot-macos"', wf_html)
+            self.assertIn('role="region"', wf_html)
+            self.assertIn("no runner", wf_html)
+            self.assertTrue((out / "ci-history.json").is_file())
+
+            # Fallback badge states from artifacts when history JSON is absent.
+            artifacts_fallback = {
+                "windows-latest": {
+                    "test_dir": True,
+                    "bench_dir": False,
+                    "test_status": {"tests": 0},
+                    "status": {},
+                },
+                "ubuntu-latest": {
+                    "test_dir": True,
+                    "bench_dir": False,
+                    "test_status": {"tests": 1},
+                    "status": {},
+                },
+                "macos-latest": {
+                    "test_dir": False,
+                    "bench_dir": False,
+                    "test_status": None,
+                    "status": {},
+                },
+            }
+            fb = build_site.compute_badge_states(None, artifacts_fallback)
+            self.assertEqual(fb["ci-windows"], "pass")
+            self.assertEqual(fb["ci-linux"], "fail")
+            self.assertEqual(fb["ci-macos"], "none")
+            self.assertEqual(fb["ci-formal"], "none")
+
 
 if __name__ == "__main__":
     unittest.main()

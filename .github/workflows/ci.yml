@@ -186,20 +186,22 @@ jobs:
           path: results/
           if-no-files-found: warn
 
-  # Publishes the report for pushes to main. "!cancelled()" makes the job run
-  # when a test or bench job failed (so a red state is published too), while
-  # skipping manual or superseding cancellations. Pull requests and manual
-  # runs on other refs never deploy.
+  # Publishes the report, per-OS badges, and waterfall for pushes/manual runs on
+  # main. "!cancelled()" makes the job run when a test, bench, or formal job
+  # failed (so failing/infra states are published too), while skipping manual or
+  # superseding cancellations. Pull requests and non-main refs never deploy.
   pages:
     name: pages
-    needs: [test, bench]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [test, bench, formal]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       pages: write
       id-token: write
       contents: read
+      actions: read
+      checks: read
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -226,11 +228,24 @@ jobs:
           path: artifacts
         continue-on-error: true
 
+      - name: Collect CI history
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python tools/collect_ci_history.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --branch main \
+            --out ci-history.json \
+            --previous-url "https://toyoshim-i.github.io/aydb/ci-history.json" \
+            --current-run-id "$GITHUB_RUN_ID" \
+            || echo "warning: CI history collection failed; falling back to artifacts"
+
       - name: Build site
         run: |
           mkdir -p artifacts
           python tools/build_site.py \
             --artifacts artifacts \
+            --history ci-history.json \
             --repo . \
             --out site \
             --sha "$GITHUB_SHA" \
