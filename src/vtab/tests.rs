@@ -4810,7 +4810,8 @@ fn failed_in_tx_rename_near_tx_budget_reverts_cleanly_on_commit() {
     conn.register_aydb_module(Arc::clone(&engine)).unwrap();
 
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE t_pre USING aydb(table_id = 1, durability = 'buffered', columns = 'id INTEGER PRIMARY KEY, v TEXT');
+        "PRAGMA legacy_alter_table = OFF;
+         CREATE VIRTUAL TABLE t_pre USING aydb(table_id = 1, durability = 'buffered', columns = 'id INTEGER PRIMARY KEY, v TEXT');
          CREATE VIEW bad_v AS SELECT * FROM missing_tbl;",
     )
     .unwrap();
@@ -4869,7 +4870,8 @@ fn poisoned_in_tx_rename_revert_fails_commit_instead_of_silently_ignoring() {
     conn.register_aydb_module(Arc::clone(&engine)).unwrap();
 
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE t_p USING aydb(table_id = 1, durability = 'buffered', columns = 'id INTEGER PRIMARY KEY, v TEXT');
+        "PRAGMA legacy_alter_table = OFF;
+         CREATE VIRTUAL TABLE t_p USING aydb(table_id = 1, durability = 'buffered', columns = 'id INTEGER PRIMARY KEY, v TEXT');
          CREATE VIEW bad_v AS SELECT * FROM missing_tbl;
          BEGIN;
          INSERT INTO t_p VALUES (1, 'a');",
@@ -5057,6 +5059,7 @@ fn owner_lazy_xconnect_with_quota_change_preserves_state_and_rolls_back_cleanly(
         }
         // Mutate sqlite_master DDL so the next connection lazily `xConnect`s t2 (changed max_bytes +
         // inline_max) and t3 (newly capped large table) with quota_registered == false.
+        setup.disable_defensive_mode_for_test();
         setup
             .execute_batch(
                 "PRAGMA writable_schema = ON;

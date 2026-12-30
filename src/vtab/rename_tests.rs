@@ -298,6 +298,7 @@ fn a_table_with_a_stored_check_can_be_renamed() {
     let fixture = Fixture::new("rename_check");
     {
         let conn = fixture.open();
+        conn.disable_defensive_mode_for_test();
         conn.execute_batch(
             "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='k INTEGER PRIMARY KEY, x INT');
              INSERT INTO t VALUES (1, 10);
@@ -503,7 +504,10 @@ fn failed_rename_under_read_lock_preserves_name_and_rows() {
             .unwrap();
         if with_view {
             conn1
-                .execute_batch("CREATE VIEW vt AS SELECT k, v FROM t;")
+                .execute_batch(
+                    "PRAGMA legacy_alter_table = OFF;
+                     CREATE VIEW vt AS SELECT k, v FROM t;",
+                )
                 .unwrap();
         }
 
@@ -560,7 +564,8 @@ fn failed_rename_with_broken_view_preserves_name_and_rows() {
     conn.execute_batch("INSERT INTO t VALUES (1, 'a', 10)")
         .unwrap();
     conn.execute_batch(
-        "CREATE TABLE helper(x INT);
+        "PRAGMA legacy_alter_table = OFF;
+         CREATE TABLE helper(x INT);
          CREATE VIEW broken_v AS SELECT k FROM t, helper;
          DROP TABLE helper;",
     )
@@ -669,7 +674,8 @@ fn in_tx_aborted_rename_with_broken_view_reconciles_before_commit() {
     conn.execute_batch("INSERT INTO t VALUES (1, 'a', 10)")
         .unwrap();
     conn.execute_batch(
-        "CREATE TABLE helper(x INT);
+        "PRAGMA legacy_alter_table = OFF;
+         CREATE TABLE helper(x INT);
          CREATE VIEW broken_v AS SELECT k FROM t, helper;
          DROP TABLE helper;",
     )

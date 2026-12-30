@@ -158,6 +158,22 @@ impl SqliteConnection {
         Ok(())
     }
 
+    /// Disables SQLite defensive mode on this connection so tests can rewrite `sqlite_master`
+    /// via `PRAGMA writable_schema = ON` to simulate legacy persisted table definitions
+    /// (Apple's system `libsqlite3` on macOS enables `SQLITE_DBCONFIG_DEFENSIVE` by default).
+    #[cfg(test)]
+    pub(crate) fn disable_defensive_mode_for_test(&self) {
+        let mut current: c_int = 0;
+        let _ = unsafe {
+            crate::vtab::ffi::sqlite3_db_config(
+                self.db,
+                crate::vtab::ffi::SQLITE_DBCONFIG_DEFENSIVE,
+                0 as c_int,
+                &mut current as *mut c_int,
+            )
+        };
+    }
+
     /// Prepares a parameterized SQL statement for repeated low-overhead execution.
     pub fn prepare(&self, sql: &str) -> io::Result<SqliteStatement<'_>> {
         if sql.as_bytes().contains(&0) {
@@ -325,5 +341,64 @@ impl<'a> SqliteStatement<'a> {
             }
             _ => SqlValue::Blob(self.stmt.column_blob_bytes(col).to_vec()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vtab::ffi::{SQLITE_DBCONFIG_DEFENSIVE, sqlite3_db_config};
+
+    #[test]
+    fn disable_defensive_mode_and_legacy_alter_table_override_apple_defaults() {
+        let conn = SqliteConnection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(k INTEGER PRIMARY KEY, x INT);
+             CREATE VIEW bad_v AS SELECT * FROM missing_tbl;",
+        )
+        .unwrap();
+
+        // Simulate macOS Apple libsqlite3 defaults: defensive mode ON and legacy_alter_table ON.
+        let mut defensive: c_int = 0;
+        let rc = unsafe {
+            sqlite3_db_config(
+                conn.db,
+                SQLITE_DBCONFIG_DEFENSIVE,
+                1 as c_int,
+                &mut defensive as *mut c_int,
+            )
+        };
+        if rc == SQLITE_OK {
+            assert_eq!(defensive, 1);
+            // While defensive mode is on, writable_schema cannot modify sqlite_master.
+            let err = conn
+                .execute_batch(
+                    "PRAGMA writable_schema = ON;
+                     UPDATE sqlite_master SET sql = sql WHERE name = 't';",
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("may not be modified"),
+                "unexpected defensive error: {err}"
+            );
+        }
+
+        // Even with defensive mode active, PRAGMA legacy_alter_table = OFF must restore
+        // modern view-validation errors on ALTER TABLE RENAME.
+        conn.execute_batch("PRAGMA legacy_alter_table = ON;")
+            .unwrap();
+        conn.execute_batch("PRAGMA legacy_alter_table = OFF;")
+            .unwrap();
+        assert!(conn.execute_batch("ALTER TABLE t RENAME TO u;").is_err());
+
+        // Disabling defensive mode via the test helper restores writable_schema updates.
+        conn.disable_defensive_mode_for_test();
+        conn.execute_batch(
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_master SET sql = sql WHERE name = 't';
+             PRAGMA writable_schema = OFF;",
+        )
+        .unwrap();
     }
 }

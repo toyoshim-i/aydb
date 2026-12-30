@@ -95,6 +95,7 @@ fn legacy_check_table(name: &str) -> Fixture {
         _engine_dir: engine_dir,
     };
     let conn = fixture.open();
+    conn.disable_defensive_mode_for_test();
     conn.execute_batch(
         "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='k INTEGER PRIMARY KEY, x INT UNIQUE');
          INSERT INTO t VALUES (1, 10), (2, 20);
@@ -221,6 +222,7 @@ fn legacy_table_with(name: &str, column: &str) -> Fixture {
     let fixture = legacy_check_table(name);
     // Replace the CHECK that `legacy_check_table` spliced in by the clause under test.
     let conn = fixture.open();
+    conn.disable_defensive_mode_for_test();
     conn.execute_batch(&format!(
         "PRAGMA writable_schema = ON;
          UPDATE sqlite_master SET sql = replace(sql, 'x INT CHECK(x > 0) UNIQUE', '{}') WHERE name = 't';",
@@ -338,6 +340,7 @@ fn create_rejects_autoincrement_with_a_message() {
     let legacy = legacy_check_table("autoincrement_legacy");
     {
         let setup = legacy.open();
+        setup.disable_defensive_mode_for_test();
         setup
             .execute_batch(
                 "PRAGMA writable_schema = ON;

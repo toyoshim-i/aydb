@@ -72,6 +72,10 @@ pub const SQLITE_INDEX_SCAN_UNIQUE: c_int = 1;
 /// `sqlite3_vtab_config` option: `xUpdate` returns `SQLITE_CONSTRAINT` before it changes anything.
 pub const SQLITE_VTAB_CONSTRAINT_SUPPORT: c_int = 1;
 
+/// `sqlite3_db_config` option: disables SQL features that can corrupt the database
+/// (enabled by default in Apple's system `libsqlite3` on macOS).
+pub const SQLITE_DBCONFIG_DEFENSIVE: c_int = 1010;
+
 // Transaction states returned by `sqlite3_txn_state`
 pub const SQLITE_TXN_NONE: c_int = 0;
 pub const SQLITE_TXN_READ: c_int = 1;
@@ -241,11 +245,12 @@ pub struct sqlite3_module {
 
 unsafe impl Sync for sqlite3_module {}
 
-// `sqlite3_vtab_config` is variadic, which only the C calling convention can express.
+// Variadic SQLite APIs require the C calling convention.
 #[cfg_attr(windows, link(name = "winsqlite3"))]
 #[cfg_attr(all(unix, not(kani)), link(name = "sqlite3"))]
 unsafe extern "C" {
     pub fn sqlite3_vtab_config(db: *mut sqlite3, op: c_int, ...) -> c_int;
+    pub fn sqlite3_db_config(db: *mut sqlite3, op: c_int, ...) -> c_int;
 }
 
 #[cfg_attr(windows, link(name = "winsqlite3"))]

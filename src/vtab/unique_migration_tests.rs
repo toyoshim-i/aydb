@@ -1261,6 +1261,7 @@ fn rejected_snapshot_writes_preserve_marker_and_schema_change_invalidates_it() {
         let c = SqliteConnection::open_file(&schema_path).unwrap();
         c.register_aydb_module_with_options(engine.clone(), false)
             .unwrap();
+        c.disable_defensive_mode_for_test();
         c.execute_batch(
             "CREATE VIRTUAL TABLE u USING aydb(table_id=2, columns='k TEXT PRIMARY KEY NOT NULL, a TEXT NOT NULL, b TEXT');
              PRAGMA writable_schema = ON;
@@ -1602,6 +1603,7 @@ fn unsupported_table_write_does_not_migrate_or_mutate_unique_marker() {
             )
             .unwrap();
     });
+    setup.disable_defensive_mode_for_test();
     setup
         .execute_batch(
             "PRAGMA writable_schema = ON;
