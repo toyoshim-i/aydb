@@ -90,17 +90,14 @@ fn retry_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 /// does not support `F_FULLFSYNC` (`ENOTSUP`, `EOPNOTSUPP`, `ENOTTY`).
 #[cfg(any(target_os = "macos", test))]
 fn sync_full_or_fallback(
-    mut full: impl FnMut() -> io::Result<()>,
+    full: impl FnMut() -> io::Result<()>,
     fallback: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
-    loop {
-        match retry_eintr(&mut full) {
-            Ok(()) => return Ok(()),
-            Err(e) if full_fsync_unsupported(e.raw_os_error().unwrap_or(0)) => break,
-            Err(e) => return Err(e),
-        }
+    match retry_eintr(full) {
+        Ok(()) => Ok(()),
+        Err(e) if full_fsync_unsupported(e.raw_os_error().unwrap_or(0)) => retry_eintr(fallback),
+        Err(e) => Err(e),
     }
-    retry_eintr(fallback)
 }
 
 #[cfg(target_os = "macos")]
