@@ -490,17 +490,22 @@ fn deferred_gc_on_sharing_violation_and_orphan_sweep() {
         })
         .expect("retire idx 10");
 
-        // On Windows, `locked_idx_name` could not be deleted because `held_handle` is open;
-        // verify it remains queued in `pending_delete_files` and persisted on the next commit.
+        // Standby Gen 2 still references `locked_idx_name`, so it remains queued for one
+        // generation on every platform until the next commit overwrites the standby slot.
+        assert!(mgr.state().pending_delete_files.contains(&locked_idx_name));
+
+        // Gen 4 overwrites standby Gen 2 so `locked_idx_name` is now eligible for deletion.
+        mgr.commit_update(|s| {
+            s.checkpoint_lsn = 42;
+        })
+        .expect("commit rotating standby past gen 2");
+
+        // On Windows, `locked_idx_name` still cannot be deleted while `held_handle` is open;
+        // on Unix, unlinking an open file succeeds immediately while `held_handle` stays readable.
         #[cfg(windows)]
-        {
-            assert!(mgr.state().pending_delete_files.contains(&locked_idx_name));
-            mgr.commit_update(|s| {
-                s.checkpoint_lsn = 42;
-            })
-            .expect("commit with pending delete");
-            assert!(mgr.state().pending_delete_files.contains(&locked_idx_name));
-        }
+        assert!(mgr.state().pending_delete_files.contains(&locked_idx_name));
+        #[cfg(not(windows))]
+        assert!(mgr.state().pending_delete_files.is_empty());
     }
 
     // Now drop the held handle (antivirus scan finished) and reopen `BootMetaManager`;
