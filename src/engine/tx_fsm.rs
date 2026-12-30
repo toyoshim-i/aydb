@@ -89,10 +89,21 @@ impl TxCore {
         }
     }
 
-    /// True while the transaction owns the writer slot and has not entered `FlushingWal`.
+    /// True while the transaction owns the writer slot and has not entered `FlushingWal` or
+    /// `SyncInFlight` (once WAL flush starts, no new mutations or savepoints may join).
     #[inline]
     pub(super) fn is_active(&self) -> bool {
-        !matches!(self.phase, TxPhase::FlushingWal)
+        !matches!(self.phase, TxPhase::FlushingWal | TxPhase::SyncInFlight)
+    }
+
+    #[inline]
+    pub(super) fn is_sync_in_flight(&self) -> bool {
+        self.phase == TxPhase::SyncInFlight
+    }
+
+    #[inline]
+    pub(super) fn is_flushing_wal(&self) -> bool {
+        self.phase == TxPhase::FlushingWal
     }
 
     #[inline]
@@ -156,11 +167,6 @@ pub(super) enum TxCoreState {
 }
 
 impl TxCoreState {
-    #[inline]
-    pub(super) fn is_in_tx(&self) -> bool {
-        !matches!(self, Self::Idle)
-    }
-
     #[inline]
     pub(super) fn core(&self) -> Option<&TxCore> {
         match self {
@@ -408,6 +414,10 @@ fn slice_contains_usize(xs: &[usize], needle: usize) -> bool {
     false
 }
 
+/// Highest savepoint ID reserved for internal engine/vtab operations (`STATEMENT_SAVEPOINT = i32::MIN`,
+/// `CREATE_SAVEPOINT = i32::MIN + 1`).
+const RESERVED_SAVEPOINT_CEIL: i32 = i32::MIN + 1;
+
 /// Pure transition function `(TxMachine, TxEvent) -> (TxMachine, Result<TxEffects, TxError>)`.
 pub(super) fn step(
     mut machine: TxMachine,
@@ -416,6 +426,9 @@ pub(super) fn step(
     match event {
         TxEvent::Begin => {
             if let TxCoreState::InTx(ref mut core) = machine.state {
+                if !core.is_active() {
+                    return (machine, Err(TxError::InvalidPhase));
+                }
                 let Some(next_depth) = core.depth.checked_add(1) else {
                     return (machine, Err(TxError::InvalidPhase));
                 };
@@ -433,6 +446,9 @@ pub(super) fn step(
             if let TxCoreState::InTx(ref mut core) = machine.state {
                 if core.owner_conn != Some(conn_id) {
                     return (machine, Err(TxError::Busy));
+                }
+                if !core.is_active() {
+                    return (machine, Err(TxError::InvalidPhase));
                 }
                 let Some(next_depth) = core.depth.checked_add(1) else {
                     return (machine, Err(TxError::InvalidPhase));
@@ -456,18 +472,18 @@ pub(super) fn step(
                     machine.state = TxCoreState::InTx(core);
                     effects.push(TxEffect::InitTxData);
                 }
-                TxCoreState::InTx(core) if core.is_active() => {
+                TxCoreState::InTx(core) => {
                     if core.owner_conn != Some(conn_id) {
                         return (machine, Err(TxError::Busy));
+                    }
+                    if !core.is_active() {
+                        return (machine, Err(TxError::InvalidPhase));
                     }
                     if !slice_contains_usize(&core.vtabs, vtab_id) {
                         core.vtabs.push(vtab_id);
                         core.synced_vtabs.clear();
                         core.sync_durability_upgrade = false;
                     }
-                }
-                TxCoreState::InTx(_) => {
-                    return (machine, Err(TxError::InvalidPhase));
                 }
             }
             (machine, Ok(effects))
@@ -617,11 +633,13 @@ pub(super) fn step(
         }
         TxEvent::FinishPrepare { ok } => {
             if let TxCoreState::InTx(ref mut core) = machine.state {
-                core.phase = if ok {
-                    TxPhase::Prepared
-                } else {
-                    TxPhase::Active
-                };
+                if core.phase == TxPhase::Preparing {
+                    core.phase = if ok {
+                        TxPhase::Prepared
+                    } else {
+                        TxPhase::Active
+                    };
+                }
             }
             (machine, Ok(TxEffects::empty()))
         }
@@ -631,14 +649,20 @@ pub(super) fn step(
             is_statement,
             check_poison,
         } => {
+            if owner_conn.is_none() && sp_id <= RESERVED_SAVEPOINT_CEIL {
+                return (machine, Err(TxError::UnknownSavepoint(sp_id)));
+            }
             if check_poison && machine.health == HealthState::Poisoned {
                 return (machine, Err(TxError::Poisoned));
             }
             let mut effects = TxEffects::empty();
             match &mut machine.state {
-                TxCoreState::InTx(core) if core.is_active() => {
+                TxCoreState::InTx(core) => {
                     if let Err(e) = check_active_conn(core, owner_conn) {
                         return (machine, Err(e));
+                    }
+                    if !core.is_active() {
+                        return (machine, Err(TxError::InvalidPhase));
                     }
                     core.invalidate_prepare();
                     if core.savepoints.iter().any(|s| s.sp_id == sp_id) {
@@ -679,25 +703,40 @@ pub(super) fn step(
                         zero_buf_offset: true,
                     });
                 }
-                TxCoreState::InTx(_) => return (machine, Err(TxError::InvalidPhase)),
             }
             (machine, Ok(effects))
         }
         TxEvent::ReleaseSavepoint { conn_id, sp_id } => {
             let TxCoreState::InTx(ref mut core) = machine.state else {
-                return (machine, Ok(TxEffects::empty()));
+                return if conn_id.is_none() {
+                    (machine, Err(TxError::UnknownSavepoint(sp_id)))
+                } else {
+                    (machine, Ok(TxEffects::empty()))
+                };
             };
-            if !core.is_active() {
-                return (machine, Ok(TxEffects::empty()));
-            }
             if let Err(e) = check_active_conn(core, conn_id) {
                 return (machine, Err(e));
             }
-            let pos = core
-                .savepoints
-                .iter()
-                .position(|s| s.sp_id == sp_id)
-                .or_else(|| core.savepoints.iter().position(|s| s.sp_id > sp_id));
+            if core.phase == TxPhase::SyncInFlight {
+                return (machine, Err(TxError::InvalidPhase));
+            }
+            if !core.is_active() {
+                return (machine, Ok(TxEffects::empty()));
+            }
+            let pos = if conn_id.is_none() {
+                if sp_id <= RESERVED_SAVEPOINT_CEIL {
+                    return (machine, Err(TxError::UnknownSavepoint(sp_id)));
+                }
+                let Some(p) = core.savepoints.iter().position(|s| s.sp_id == sp_id) else {
+                    return (machine, Err(TxError::UnknownSavepoint(sp_id)));
+                };
+                Some(p)
+            } else {
+                core.savepoints
+                    .iter()
+                    .position(|s| s.sp_id == sp_id)
+                    .or_else(|| core.savepoints.iter().position(|s| s.sp_id > sp_id))
+            };
             let mut effects = TxEffects::empty();
             if let Some(pos) = pos {
                 let implicit_tx = core.savepoints[pos].implicit_tx;
@@ -717,21 +756,25 @@ pub(super) fn step(
             (machine, Ok(effects))
         }
         TxEvent::RollbackToSavepoint { conn_id, sp_id } => {
-            if let TxCoreState::InTx(ref core) = machine.state {
-                if core.is_active() {
-                    if let Err(e) = check_active_conn(core, conn_id) {
-                        return (machine, Err(e));
-                    }
-                } else if !matches!(core.phase, TxPhase::FlushingWal) {
-                    return (machine, Ok(TxEffects::empty()));
-                }
-            }
             let TxCoreState::InTx(ref mut core) = machine.state else {
-                return (machine, Ok(TxEffects::empty()));
+                return if conn_id.is_none() {
+                    (machine, Err(TxError::UnknownSavepoint(sp_id)))
+                } else {
+                    (machine, Ok(TxEffects::empty()))
+                };
             };
+            if let Err(e) = check_active_conn(core, conn_id) {
+                return (machine, Err(e));
+            }
+            if core.phase == TxPhase::SyncInFlight {
+                return (machine, Err(TxError::InvalidPhase));
+            }
+            if conn_id.is_none() && sp_id <= RESERVED_SAVEPOINT_CEIL {
+                return (machine, Err(TxError::UnknownSavepoint(sp_id)));
+            }
             core.invalidate_prepare();
             let Some(pos) = core.savepoints.iter().position(|s| s.sp_id == sp_id) else {
-                if core.savepoints.iter().any(|s| s.sp_id < sp_id) {
+                if conn_id.is_none() || core.savepoints.iter().any(|s| s.sp_id < sp_id) {
                     return (machine, Err(TxError::UnknownSavepoint(sp_id)));
                 }
                 core.savepoints.clear();
@@ -766,10 +809,11 @@ pub(super) fn step(
             buf_len_exceeds_chunk,
         } => {
             if let TxCoreState::InTx(ref core) = machine.state {
-                if core.is_active() {
-                    if let Err(e) = check_active_conn(core, conn_id) {
-                        return (machine, Err(e));
-                    }
+                if let Err(e) = check_active_conn(core, conn_id) {
+                    return (machine, Err(e));
+                }
+                if core.phase == TxPhase::SyncInFlight {
+                    return (machine, Err(TxError::InvalidPhase));
                 }
             }
             if defer_sync_allowed {
@@ -830,6 +874,9 @@ pub(super) fn step(
             let TxCoreState::InTx(ref mut core) = machine.state else {
                 return (machine, Err(TxError::InvalidPhase));
             };
+            if !core.is_active() {
+                return (machine, Err(TxError::InvalidPhase));
+            }
             core.phase = TxPhase::FlushingWal;
             let durability = if core.pending_sync {
                 WriteDurability::SyncTransactional
@@ -871,17 +918,16 @@ pub(super) fn step(
             }
         }
         TxEvent::FinishSyncCommit { ok } => {
-            if let TxCoreState::InTx(ref mut core) = machine.state {
-                if core.phase == TxPhase::SyncInFlight {
-                    core.phase = TxPhase::FlushingWal;
-                }
-            }
             if machine.health == HealthState::Poisoned {
                 return (machine, Err(TxError::Poisoned));
             }
-            if !machine.state.is_in_tx() {
+            let TxCoreState::InTx(ref mut core) = machine.state else {
+                return (machine, Err(TxError::InvalidPhase));
+            };
+            if core.phase != TxPhase::SyncInFlight || core.pending_record_count != 0 {
                 return (machine, Err(TxError::InvalidPhase));
             }
+            core.phase = TxPhase::FlushingWal;
             if ok {
                 machine.state = TxCoreState::Idle;
                 (machine, Ok(TxEffects::one(TxEffect::PublishCommittedTx)))
@@ -896,10 +942,8 @@ pub(super) fn step(
         }
         TxEvent::Rollback { conn_id } => {
             if let TxCoreState::InTx(ref core) = machine.state {
-                if core.is_active() {
-                    if let Err(e) = check_active_conn(core, conn_id) {
-                        return (machine, Err(e));
-                    }
+                if let Err(e) = check_active_conn(core, conn_id) {
+                    return (machine, Err(e));
                 }
             }
             let prev = core::mem::take(&mut machine.state);
@@ -1686,7 +1730,7 @@ mod tests {
     #[test]
     fn tx_fsm_enforces_inv_tx_1_through_5() {
         let mut m = TxMachine::new();
-        assert!(!m.state.is_in_tx());
+        assert!(matches!(m.state, TxCoreState::Idle));
 
         // INV-TX-2 & INV-TX-3: InternalBypass keeps Prepared + sync_durability_upgrade + synced_vtabs;
         // Normal invalidates back to Active and enforces budget.
@@ -1835,7 +1879,7 @@ mod tests {
 
         // Implicit savepoint release emits CommitImplicitTx.
         step_ok(&mut m, TxEvent::Rollback { conn_id: Some(1) });
-        assert!(!m.state.is_in_tx());
+        assert!(matches!(m.state, TxCoreState::Idle));
         let imp = apply_ok(
             &mut m,
             TxEvent::Savepoint {
@@ -1894,7 +1938,7 @@ mod tests {
             ]
         );
         assert_eq!(m.health, HealthState::Poisoned);
-        assert!(!m.state.is_in_tx());
+        assert!(matches!(m.state, TxCoreState::Idle));
 
         assert_eq!(
             apply_err(&mut m, TxEvent::BeginForConn { conn_id: 3 }),
@@ -2033,6 +2077,223 @@ mod tests {
         let mut tampered_chain = n1;
         tampered_chain.steps[4].pre.state = TxCoreState::Idle;
         assert!(tampered_chain.replay_verify().is_err());
+    }
+
+    #[test]
+    fn sync_in_flight_rejects_new_tx_writes_and_unflushed_finish() {
+        let m = TxMachine::new();
+        let (m, res) = step(m, TxEvent::BeginForConn { conn_id: 1 });
+        let _ = res.unwrap();
+        let (m, res) = step(
+            m,
+            TxEvent::RecordWrite {
+                scope: WriteScope::Normal,
+                durability: WriteDurability::SyncTransactional,
+                record_count: 1,
+                batch_bytes: 16,
+                max_transaction_bytes: 1024,
+            },
+        );
+        let _ = res.unwrap();
+        let (m, res) = step(
+            m,
+            TxEvent::BeginPrepare {
+                durability: WriteDurability::SyncTransactional,
+            },
+        );
+        let _ = res.unwrap();
+        let (m, res) = step(m, TxEvent::FinishPrepare { ok: true });
+        let _ = res.unwrap();
+        let (m, res) = step(
+            m,
+            TxEvent::EnterWalFlush {
+                defer_sync_barrier: true,
+            },
+        );
+        let _ = res.unwrap();
+        let (mut m, res) = step(
+            m,
+            TxEvent::CompleteWalFlush {
+                mode: FlushCompleteMode::AwaitSync,
+            },
+        );
+        let _ = res.unwrap();
+        assert!(matches!(
+            &m.state,
+            TxCoreState::InTx(c) if c.phase == TxPhase::SyncInFlight
+        ));
+
+        assert_eq!(
+            step(m.clone(), TxEvent::Begin).1,
+            Err(TxError::InvalidPhase)
+        );
+        assert_eq!(
+            step(m.clone(), TxEvent::BeginForConn { conn_id: 1 }).1,
+            Err(TxError::InvalidPhase)
+        );
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::EnterWalFlush {
+                    defer_sync_barrier: false,
+                },
+            )
+            .1,
+            Err(TxError::InvalidPhase)
+        );
+        let (m_after_fp, fp_res) = step(m.clone(), TxEvent::FinishPrepare { ok: true });
+        assert_eq!(fp_res, Ok(TxEffects::empty()));
+        assert_eq!(m_after_fp, m);
+
+        // Non-owner connection must get `Busy` (not `InvalidPhase` or poisoning) across every
+        // connection-scoped event while `SyncInFlight`.
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::BeginVtab {
+                    conn_id: 2,
+                    vtab_id: 99,
+                },
+            )
+            .1,
+            Err(TxError::Busy)
+        );
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::Savepoint {
+                    owner_conn: Some(2),
+                    sp_id: 1,
+                    is_statement: false,
+                    check_poison: true,
+                },
+            )
+            .1,
+            Err(TxError::Busy)
+        );
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::ReleaseSavepoint {
+                    conn_id: Some(2),
+                    sp_id: 1,
+                },
+            )
+            .1,
+            Err(TxError::Busy)
+        );
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::RollbackToSavepoint {
+                    conn_id: Some(2),
+                    sp_id: 1,
+                },
+            )
+            .1,
+            Err(TxError::Busy)
+        );
+        for defer_sync_allowed in [false, true] {
+            assert_eq!(
+                step(
+                    m.clone(),
+                    TxEvent::PlanCommit {
+                        conn_id: Some(2),
+                        defer_sync_allowed,
+                        can_group: false,
+                        has_metadata_changes: false,
+                        buf_len_exceeds_chunk: false,
+                    },
+                )
+                .1,
+                Err(TxError::Busy)
+            );
+        }
+        let (m_after_foreign_rb, foreign_rb_res) =
+            step(m.clone(), TxEvent::Rollback { conn_id: Some(2) });
+        assert_eq!(foreign_rb_res, Err(TxError::Busy));
+        assert_eq!(m_after_foreign_rb.health, HealthState::Healthy);
+        assert_eq!(m_after_foreign_rb, m);
+
+        // Owner connection must get `InvalidPhase` for mutations / savepoints / commit while
+        // `SyncInFlight` (never a silent no-op).
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::BeginVtab {
+                    conn_id: 1,
+                    vtab_id: 99,
+                },
+            )
+            .1,
+            Err(TxError::InvalidPhase)
+        );
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::Savepoint {
+                    owner_conn: Some(1),
+                    sp_id: 1,
+                    is_statement: false,
+                    check_poison: true,
+                },
+            )
+            .1,
+            Err(TxError::InvalidPhase)
+        );
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::ReleaseSavepoint {
+                    conn_id: Some(1),
+                    sp_id: 1,
+                },
+            )
+            .1,
+            Err(TxError::InvalidPhase)
+        );
+        assert_eq!(
+            step(
+                m.clone(),
+                TxEvent::RollbackToSavepoint {
+                    conn_id: Some(1),
+                    sp_id: 1,
+                },
+            )
+            .1,
+            Err(TxError::InvalidPhase)
+        );
+        for defer_sync_allowed in [false, true] {
+            assert_eq!(
+                step(
+                    m.clone(),
+                    TxEvent::PlanCommit {
+                        conn_id: Some(1),
+                        defer_sync_allowed,
+                        can_group: false,
+                        has_metadata_changes: false,
+                        buf_len_exceeds_chunk: false,
+                    },
+                )
+                .1,
+                Err(TxError::InvalidPhase)
+            );
+        }
+
+        // `FinishSyncCommit` must reject non-zero `pending_record_count`.
+        if let TxCoreState::InTx(ref mut core) = m.state {
+            core.pending_record_count = 1;
+        }
+        assert_eq!(
+            step(m.clone(), TxEvent::FinishSyncCommit { ok: true }).1,
+            Err(TxError::InvalidPhase)
+        );
+        if let TxCoreState::InTx(ref mut core) = m.state {
+            core.pending_record_count = 0;
+        }
+        let (m, res) = step(m, TxEvent::FinishSyncCommit { ok: true });
+        let _ = res.unwrap();
+        assert!(matches!(m.state, TxCoreState::Idle));
     }
 }
 
@@ -2437,12 +2698,11 @@ mod kani_proofs {
     #[kani::unwind(4)]
     fn verify_tx_fsm_vtab_sync_active_vtab() {
         let phase_tag: u8 = kani::any();
-        kani::assume(phase_tag < 4);
+        kani::assume(phase_tag < 3);
         let phase = match phase_tag {
             0 => TxPhase::Active,
             1 => TxPhase::Preparing,
-            2 => TxPhase::Prepared,
-            _ => TxPhase::SyncInFlight,
+            _ => TxPhase::Prepared,
         };
         let depth_raw: usize = kani::any();
         kani::assume((1..=3).contains(&depth_raw));
@@ -2608,10 +2868,14 @@ mod kani_proofs {
             }
             3 => {
                 let ok: bool = kani::any();
-                let was_healthy_in_tx =
-                    machine.health == HealthState::Healthy && machine.state.is_in_tx();
+                let was_healthy_sync_in_flight = machine.health == HealthState::Healthy
+                    && matches!(
+                        &machine.state,
+                        TxCoreState::InTx(c)
+                            if c.phase == TxPhase::SyncInFlight && c.pending_record_count == 0
+                    );
                 let (post, res) = check_step_invariants(machine, TxEvent::FinishSyncCommit { ok });
-                if was_healthy_in_tx && !ok {
+                if was_healthy_sync_in_flight && !ok {
                     assert!(res.is_ok());
                     assert_eq!(post.health, HealthState::Poisoned);
                     assert!(matches!(post.state, TxCoreState::Idle));

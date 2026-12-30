@@ -155,7 +155,7 @@ def U32_MAX : Nat := 4294967295
   { health := .healthy, state := .idle }
 
 def TxCore.isActive (c : TxCore) : Bool :=
-  c.phase != .flushingWal
+  c.phase != .flushingWal && c.phase != .syncInFlight
 
 def TxCore.isPreparing (c : TxCore) : Bool :=
   c.phase == .preparing
@@ -214,13 +214,19 @@ def checkActiveConn (c : TxCore) (connId : Option Nat) : Option TxError :=
 def pushUniqueNat (xs : List Nat) (v : Nat) : List Nat :=
   if xs.contains v then xs else xs ++ [v]
 
+/-- Highest savepoint ID reserved for internal engine/vtab operations (`i32::MIN`, `i32::MIN + 1`). -/
+def reservedSavepointCeil : Int := -2147483647
+
 def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
   match event with
   | .begin =>
       match machine.state with
       | .inTx c =>
-          let c' := { c with depth := c.depth + 1 }
-          ({ machine with state := .inTx c' }, .ok [])
+          if !c.isActive then
+            (machine, .err .invalidPhase)
+          else
+            let c' := { c with depth := c.depth + 1 }
+            ({ machine with state := .inTx c' }, .ok [])
       | .idle =>
           ({ machine with state := .inTx (TxCore.new none) }, .ok [.initTxData])
   | .beginForConn connId =>
@@ -231,6 +237,8 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
         | .inTx c =>
             if c.ownerConn != some connId then
               (machine, .err .busy)
+            else if !c.isActive then
+              (machine, .err .invalidPhase)
             else
               let c' := { c with depth := c.depth + 1 }
               ({ machine with state := .inTx c' }, .ok [])
@@ -245,20 +253,19 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
             let c := { TxCore.new (some connId) with vtabs := [vtabId] }
             ({ machine with state := .inTx c }, .ok [.initTxData])
         | .inTx c =>
-            if c.isActive then
-              if c.ownerConn != some connId then
-                (machine, .err .busy)
-              else if !c.vtabs.contains vtabId then
-                let c' :=
-                  { c with
-                    vtabs := c.vtabs ++ [vtabId]
-                    syncedVtabs := []
-                    syncDurabilityUpgrade := false }
-                ({ machine with state := .inTx c' }, .ok [])
-              else
-                (machine, .ok [])
-            else
+            if c.ownerConn != some connId then
+              (machine, .err .busy)
+            else if !c.isActive then
               (machine, .err .invalidPhase)
+            else if !c.vtabs.contains vtabId then
+              let c' :=
+                { c with
+                  vtabs := c.vtabs ++ [vtabId]
+                  syncedVtabs := []
+                  syncDurabilityUpgrade := false }
+              ({ machine with state := .inTx c' }, .ok [])
+            else
+              (machine, .ok [])
   | .attachVtab connId vtabId =>
       match machine.state with
       | .inTx c =>
@@ -349,19 +356,26 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
   | .finishPrepare ok =>
       match machine.state with
       | .inTx c =>
-          let nextPhase := if ok then TxPhase.prepared else TxPhase.active
-          ({ machine with state := .inTx { c with phase := nextPhase } }, .ok [])
+          if c.phase == .preparing then
+            let nextPhase := if ok then TxPhase.prepared else TxPhase.active
+            ({ machine with state := .inTx { c with phase := nextPhase } }, .ok [])
+          else
+            (machine, .ok [])
       | .idle => (machine, .ok [])
   | .savepoint ownerConn spId isStatement checkPoison =>
-      if checkPoison && machine.health == .poisoned then
+      if ownerConn.isNone && decide (spId ≤ reservedSavepointCeil) then
+        (machine, .err (.unknownSavepoint spId))
+      else if checkPoison && machine.health == .poisoned then
         (machine, .err .poisoned)
       else
         match machine.state with
         | .inTx c =>
-            if c.isActive then
-              match checkActiveConn c ownerConn with
-              | some e => (machine, .err e)
-              | none =>
+            match checkActiveConn c ownerConn with
+            | some e => (machine, .err e)
+            | none =>
+                if !c.isActive then
+                  (machine, .err .invalidPhase)
+                else
                   let c1 := c.invalidatePrepare
                   if c1.savepoints.any (fun s => s.spId == spId) then
                     ({ machine with state := .inTx c1 }, .ok [])
@@ -378,8 +392,6 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
                       ({ c1 with savepoints := c1.savepoints ++ [frame] }).refreshStatementSavepointActive
                     ({ machine with state := .inTx c2 },
                       .ok [.captureSavepointPayload spId isStatement zeroBuf])
-            else
-              (machine, .err .invalidPhase)
         | .idle =>
             let frame : SavepointFrame :=
               { spId := spId
@@ -394,20 +406,35 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
               .ok [.initTxData, .captureSavepointPayload spId isStatement true])
   | .releaseSavepoint connId spId =>
       match machine.state with
-      | .idle => (machine, .ok [])
-      | .inTx c =>
-          if !c.isActive then
-            (machine, .ok [])
+      | .idle =>
+          if connId.isNone then
+            (machine, .err (.unknownSavepoint spId))
           else
-            match checkActiveConn c connId with
-            | some e => (machine, .err e)
-            | none =>
+            (machine, .ok [])
+      | .inTx c =>
+          match checkActiveConn c connId with
+          | some e => (machine, .err e)
+          | none =>
+              if c.phase == .syncInFlight then
+                (machine, .err .invalidPhase)
+              else if !c.isActive then
+                (machine, .ok [])
+              else if connId.isNone && decide (spId ≤ reservedSavepointCeil) then
+                (machine, .err (.unknownSavepoint spId))
+              else
                 let found :=
-                  match findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0 with
-                  | some x => some x
-                  | none => findFrameWithIdx? (fun s => decide (s.spId > spId)) c.savepoints 0
+                  if connId.isNone then
+                    findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0
+                  else
+                    match findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0 with
+                    | some x => some x
+                    | none => findFrameWithIdx? (fun s => decide (s.spId > spId)) c.savepoints 0
                 match found with
-                | none => (machine, .ok [])
+                | none =>
+                    if connId.isNone then
+                      (machine, .err (.unknownSavepoint spId))
+                    else
+                      (machine, .ok [])
                 | some (pos, frame) =>
                     let sps' := c.savepoints.take pos
                     let c' := ({ c with savepoints := sps' }).refreshStatementSavepointActive
@@ -422,21 +449,24 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
                     ({ machine with state := .inTx c' }, .ok effs)
   | .rollbackToSavepoint connId spId =>
       match machine.state with
-      | .idle => (machine, .ok [])
+      | .idle =>
+          if connId.isNone then
+            (machine, .err (.unknownSavepoint spId))
+          else
+            (machine, .ok [])
       | .inTx c =>
-          let connErr :=
-            if c.isActive then checkActiveConn c connId
-            else none
-          match connErr with
+          match checkActiveConn c connId with
           | some e => (machine, .err e)
           | none =>
-              if !c.isActive && c.phase != .flushingWal then
-                (machine, .ok [])
+              if c.phase == .syncInFlight then
+                (machine, .err .invalidPhase)
+              else if connId.isNone && decide (spId ≤ reservedSavepointCeil) then
+                (machine, .err (.unknownSavepoint spId))
               else
                 let c1 := c.invalidatePrepare
                 match findFrameWithIdx? (fun s => s.spId == spId) c1.savepoints 0 with
                 | none =>
-                    if c1.savepoints.any (fun s => decide (s.spId < spId)) then
+                    if connId.isNone || c1.savepoints.any (fun s => decide (s.spId < spId)) then
                       ({ machine with state := .inTx c1 }, .err (.unknownSavepoint spId))
                     else
                       let c2 :=
@@ -459,49 +489,47 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
                     ({ machine with state := .inTx c2 },
                       .ok [.bumpUniqueGenIfModified, .restoreSavepointPayload pos (marker.recordCount == 0)])
   | .planCommit connId deferSyncAllowed canGroup hasMetadataChanges bufLenExceedsChunk =>
-      let connErr :=
-        match machine.state with
-        | .inTx c => if c.isActive then checkActiveConn c connId else none
-        | .idle => none
-      match connErr with
-      | some e => (machine, .err e)
-      | none =>
+      match machine.state with
+      | .idle =>
           if deferSyncAllowed then
-            let deferrable :=
-              match machine.state with
-              | .inTx c =>
+            (machine, .ok [.fallbackFullCommit])
+          else
+            (machine, .ok [])
+      | .inTx c =>
+          match checkActiveConn c connId with
+          | some e => (machine, .err e)
+          | none =>
+              if c.phase == .syncInFlight then
+                (machine, .err .invalidPhase)
+              else if deferSyncAllowed then
+                let deferrable :=
                   c.phase == .prepared &&
                   c.depth == 1 &&
                   c.pendingSync &&
                   c.pendingRecordCount > 0 &&
                   !bufLenExceedsChunk
-              | .idle => false
-            if !deferrable then
-              (machine, .ok [.fallbackFullCommit])
-            else if machine.health == .poisoned then
-              (machine, .err .poisoned)
-            else if !canGroup then
-              (machine, .ok [.drainPendingGroup])
-            else
-              (machine, .ok [])
-          else
-            match machine.state with
-            | .idle => (machine, .ok [])
-            | .inTx c =>
-                if !c.isActive then
-                  (machine, .ok [])
-                else if c.depth > 1 then
-                  let c' := { c with depth := c.depth - 1 }
-                  ({ machine with state := .inTx c' }, .ok [.decDepthDone])
+                if !deferrable then
+                  (machine, .ok [.fallbackFullCommit])
                 else if machine.health == .poisoned then
                   (machine, .err .poisoned)
-                else if c.phase != .prepared then
-                  let effDur := c.effectiveDurability .bufferedFast
-                  (machine, .ok [.ensurePreparedBeforeCommit effDur])
-                else if c.pendingRecordCount == 0 && !hasMetadataChanges then
-                  (machine, .ok [.clearEmptyOverlay])
-                else
+                else if !canGroup then
                   (machine, .ok [.drainPendingGroup])
+                else
+                  (machine, .ok [])
+              else if !c.isActive then
+                (machine, .ok [])
+              else if c.depth > 1 then
+                let c' := { c with depth := c.depth - 1 }
+                ({ machine with state := .inTx c' }, .ok [.decDepthDone])
+              else if machine.health == .poisoned then
+                (machine, .err .poisoned)
+              else if c.phase != .prepared then
+                let effDur := c.effectiveDurability .bufferedFast
+                (machine, .ok [.ensurePreparedBeforeCommit effDur])
+              else if c.pendingRecordCount == 0 && !hasMetadataChanges then
+                (machine, .ok [.clearEmptyOverlay])
+              else
+                (machine, .ok [.drainPendingGroup])
   | .enterWalFlush deferSyncBarrier =>
       if machine.health == .poisoned then
         (machine, .err .poisoned)
@@ -509,14 +537,17 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
         match machine.state with
         | .idle => (machine, .err .invalidPhase)
         | .inTx c =>
-            let dur := if c.pendingSync then WriteDurability.syncTransactional else WriteDurability.bufferedFast
-            let rc := c.pendingRecordCount
-            let c' :=
-              { c with
-                phase := .flushingWal
-                pendingRecordCount := 0
-                pendingSync := false }
-            ({ machine with state := .inTx c' }, .ok [.flushWal dur rc deferSyncBarrier])
+            if !c.isActive then
+              (machine, .err .invalidPhase)
+            else
+              let dur := if c.pendingSync then WriteDurability.syncTransactional else WriteDurability.bufferedFast
+              let rc := c.pendingRecordCount
+              let c' :=
+                { c with
+                  phase := .flushingWal
+                  pendingRecordCount := 0
+                  pendingSync := false }
+              ({ machine with state := .inTx c' }, .ok [.flushWal dur rc deferSyncBarrier])
   | .completeWalFlush mode =>
       match machine.state with
       | .idle => (machine, .err .invalidPhase)
@@ -532,27 +563,23 @@ def step (machine : TxMachine) (event : TxEvent) : TxMachine × TxOutcome :=
             | .handOffGroup =>
                 ({ machine with state := .idle }, .ok [.handOffPendingGroup])
   | .finishSyncCommit ok =>
-      let m1 : TxMachine :=
-        match machine.state with
-        | .inTx c =>
-            if c.phase == .syncInFlight then
-              { machine with state := .inTx { c with phase := .flushingWal } }
-            else
-              machine
-        | .idle => machine
-      if m1.health == .poisoned then
-        (m1, .err .poisoned)
-      else if !m1.state.isInTx then
-        (m1, .err .invalidPhase)
-      else if ok then
-        ({ m1 with state := .idle }, .ok [.publishCommittedTx])
+      if machine.health == .poisoned then
+        (machine, .err .poisoned)
       else
-        ({ health := .poisoned, state := .idle },
-          .ok [.poisonEngineSyncFailed, .restoreStartMetaAndRelease])
+        match machine.state with
+        | .idle => (machine, .err .invalidPhase)
+        | .inTx c =>
+            if c.phase != .syncInFlight || c.pendingRecordCount != 0 then
+              (machine, .err .invalidPhase)
+            else if ok then
+              ({ machine with state := .idle }, .ok [.publishCommittedTx])
+            else
+              ({ health := .poisoned, state := .idle },
+                .ok [.poisonEngineSyncFailed, .restoreStartMetaAndRelease])
   | .rollback connId =>
       let connErr :=
         match machine.state with
-        | .inTx c => if c.isActive then checkActiveConn c connId else none
+        | .inTx c => checkActiveConn c connId
         | .idle => none
       match connErr with
       | some e => (machine, .err e)
@@ -610,9 +637,12 @@ theorem tx_well_formed_step (m : TxMachine) (ev : TxEvent)
       cases state with
       | idle => simp [step]
       | inTx c =>
-          simp only [step, txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
-            decide_eq_true_eq, beq_iff_eq] at hwf ⊢
-          exact ⟨by omega, hwf.2⟩
+          simp only [step]
+          split
+          · exact hwf
+          · simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
+              decide_eq_true_eq, beq_iff_eq] at hwf ⊢
+            exact ⟨by omega, hwf.2⟩
   | beginForConn connId =>
       by_cases hp : health == .poisoned
       · simpa [step, hp] using hwf
@@ -625,9 +655,11 @@ theorem tx_well_formed_step (m : TxMachine) (ev : TxEvent)
             simp only [step, hp, Bool.false_eq_true, ↓reduceIte]
             split
             · exact hwf
-            · simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
-                decide_eq_true_eq, beq_iff_eq]
-              exact ⟨by omega, hwfParts.2⟩
+            · split
+              · exact hwf
+              · simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
+                  decide_eq_true_eq, beq_iff_eq]
+                exact ⟨by omega, hwfParts.2⟩
   | beginVtab connId vtabId =>
       by_cases hp : health == .poisoned
       · simpa [step, hp] using hwf
@@ -636,10 +668,10 @@ theorem tx_well_formed_step (m : TxMachine) (ev : TxEvent)
         | inTx c =>
             simp only [step, hp, Bool.false_eq_true, ↓reduceIte]
             split
+            · exact hwf
             · split
               · exact hwf
               · split <;> exact hwf
-            · exact hwf
   | attachVtab connId vtabId =>
       cases state with
       | idle => simp [step]
@@ -693,14 +725,16 @@ theorem tx_well_formed_step (m : TxMachine) (ev : TxEvent)
       | idle => simp [step]
       | inTx c =>
           simp only [step]
-          exact hwf
+          split <;> exact hwf
   | savepoint ownerConn spId isStmt checkPoison =>
       cases state with
       | idle =>
           dsimp only [step]
           split
           · exact hwf
-          · simp [TxCore.refreshStatementSavepointActive]
+          · split
+            · exact hwf
+            · simp [TxCore.refreshStatementSavepointActive]
       | inTx c =>
           have hwfParts := hwf
           simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
@@ -709,89 +743,99 @@ theorem tx_well_formed_step (m : TxMachine) (ev : TxEvent)
           split
           · exact hwf
           · split
-            · split
-              · exact hwf
-              · split
-                · simpa [TxCore.invalidatePrepare, txWellFormedBool, txWellFormedCoreBool,
-                    Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] using hwfParts
-                · simp [TxCore.refreshStatementSavepointActive, TxCore.invalidatePrepare, hwfParts]
             · exact hwf
-  | releaseSavepoint connId spId =>
-      cases state with
-      | idle => simp [step]
-      | inTx c =>
-          have hwfParts := hwf
-          simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
-            decide_eq_true_eq, beq_iff_eq] at hwfParts
-          simp only [step]
-          split
-          · exact hwf
-          · split
-            · exact hwf
-            · split
-              · exact hwf
-              · simp [TxCore.refreshStatementSavepointActive, hwfParts]
-  | rollbackToSavepoint connId spId =>
-      cases state with
-      | idle => simp [step]
-      | inTx c =>
-          have hwfParts := hwf
-          simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
-            decide_eq_true_eq, beq_iff_eq] at hwfParts
-          simp only [step]
-          split
-          · exact hwf
-          · split
-            · exact hwf
-            · split
-              · split
-                · simpa [TxCore.invalidatePrepare, txWellFormedBool, txWellFormedCoreBool,
-                    Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] using hwfParts
-                · simp [TxCore.invalidatePrepare, hwfParts]
-              · simp [TxCore.refreshStatementSavepointActive, TxCore.invalidatePrepare, hwfParts]
-  | planCommit connId deferSyncAllowed canGroup hasMeta bufExceeds =>
-      cases state with
-      | idle =>
-          dsimp only [step]
-          split
-          · split
-            · simp
-            · split
-              · simp
-              · split <;> simp
-          · simp
-      | inTx c =>
-          have hwfParts := hwf
-          simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
-            decide_eq_true_eq, beq_iff_eq] at hwfParts
-          dsimp only [step]
-          split
-          · exact hwf
-          · split
             · split
               · exact hwf
               · split
                 · exact hwf
-                · split <;> exact hwf
+                · split
+                  · simpa [TxCore.invalidatePrepare, txWellFormedBool, txWellFormedCoreBool,
+                      Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] using hwfParts
+                  · simp [TxCore.refreshStatementSavepointActive, TxCore.invalidatePrepare, hwfParts]
+  | releaseSavepoint connId spId =>
+      cases state with
+      | idle =>
+          dsimp only [step]
+          split <;> simp
+      | inTx c =>
+          have hwfParts := hwf
+          simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
+            decide_eq_true_eq, beq_iff_eq] at hwfParts
+          simp only [step]
+          split
+          · exact hwf
+          · split
+            · exact hwf
             · split
               · exact hwf
               · split
-                · next hGt =>
-                    simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
-                      decide_eq_true_eq, beq_iff_eq]
-                    exact ⟨by omega, hwfParts.2⟩
+                · exact hwf
+                · split
+                  · split <;> exact hwf
+                  · simp [TxCore.refreshStatementSavepointActive, hwfParts]
+  | rollbackToSavepoint connId spId =>
+      cases state with
+      | idle =>
+          dsimp only [step]
+          split <;> simp
+      | inTx c =>
+          have hwfParts := hwf
+          simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
+            decide_eq_true_eq, beq_iff_eq] at hwfParts
+          simp only [step]
+          split
+          · exact hwf
+          · split
+            · exact hwf
+            · split
+              · exact hwf
+              · split
+                · split
+                  · simpa [TxCore.invalidatePrepare, txWellFormedBool, txWellFormedCoreBool,
+                      Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] using hwfParts
+                  · simp [TxCore.invalidatePrepare, hwfParts]
+                · simp [TxCore.refreshStatementSavepointActive, TxCore.invalidatePrepare, hwfParts]
+  | planCommit connId deferSyncAllowed canGroup hasMeta bufExceeds =>
+      cases state with
+      | idle =>
+          dsimp only [step]
+          split <;> simp
+      | inTx c =>
+          have hwfParts := hwf
+          simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
+            decide_eq_true_eq, beq_iff_eq] at hwfParts
+          dsimp only [step]
+          split
+          · exact hwf
+          · split
+            · exact hwf
+            · split
+              · split
+                · exact hwf
                 · split
                   · exact hwf
+                  · split <;> exact hwf
+              · split
+                · exact hwf
+                · split
+                  · next hGt =>
+                      simp only [txWellFormedBool, txWellFormedCoreBool, Bool.and_eq_true,
+                        decide_eq_true_eq, beq_iff_eq]
+                      exact ⟨by omega, hwfParts.2⟩
                   · split
                     · exact hwf
-                    · split <;> exact hwf
+                    · split
+                      · exact hwf
+                      · split <;> exact hwf
   | enterWalFlush deferSyncBarrier =>
       dsimp only [step]
       split
       · exact hwf
       · cases state with
         | idle => simp
-        | inTx c => exact hwf
+        | inTx c =>
+            dsimp only
+            split <;> exact hwf
   | completeWalFlush mode =>
       cases state with
       | idle => simp [step]
@@ -807,24 +851,14 @@ theorem tx_well_formed_step (m : TxMachine) (ev : TxEvent)
       cases state with
       | idle =>
           dsimp only [step]
-          split
-          · simp
-          · simp
+          split <;> simp
       | inTx c =>
           dsimp only [step]
-          by_cases hsf : c.phase == .syncInFlight
-          · simp only [hsf, ↓reduceIte]
-            split
+          split
+          · exact hwf
+          · split
             · exact hwf
-            · split
-              · exact hwf
-              · split <;> simp
-          · simp only [hsf, Bool.false_eq_true, ↓reduceIte]
-            split
-            · exact hwf
-            · split
-              · exact hwf
-              · split <;> simp
+            · split <;> simp
   | rollback connId =>
       cases state with
       | idle =>
@@ -867,11 +901,11 @@ theorem inv_tx_1_finish_commit_clears_to_idle (m : TxMachine) (ok : Bool)
       split at h <;> contradiction
   | inTx c =>
       dsimp only [step] at h ⊢
-      by_cases hp : health == .poisoned
-      · by_cases hsf : c.phase == .syncInFlight <;> simp [hsf, hp] at h
-      · by_cases hsf : c.phase == .syncInFlight <;>
-          simp only [hsf, hp, ↓reduceIte, Bool.false_eq_true, TxCoreState.isInTx, Bool.not_true] at h ⊢ <;>
-          (cases ok <;> simp)
+      split at h
+      · contradiction
+      · split at h
+        · contradiction
+        · cases ok <;> simp_all
 
 theorem inv_tx_1_complete_flush_non_await_clears_to_idle (m : TxMachine)
     (mode : FlushCompleteMode) (effs : List TxEffect)
@@ -996,6 +1030,34 @@ theorem inv_tx_3_normal_write_invalidates_prepare
       simp only [hnb, hnp, Bool.or_false, Bool.not_false, ↓reduceIte, TxCore.invalidatePrepare]
       exact ⟨_, rfl, rfl, rfl, rfl⟩
 
+theorem inv_tx_3_sync_in_flight_rejects_write
+    (m : TxMachine) (c : TxCore) (scope : WriteScope) (dur : WriteDurability)
+    (rc bb maxB : Nat)
+    (hState : m.state = .inTx c)
+    (hPhase : c.phase = .syncInFlight)
+    (hHealthy : m.health = .healthy) :
+    step m (.recordWrite scope dur rc bb maxB) = (m, .err .invalidPhase) := by
+  have hp : (m.health == .poisoned) = false := by simp [hHealthy]
+  simp [step, canRecordWrite, hState, hPhase, hp, TxCore.isActive]
+
+theorem inv_tx_3_sync_in_flight_finish_requires_empty_pending
+    (m : TxMachine) (c : TxCore) (ok : Bool)
+    (effs : List TxEffect)
+    (hState : m.state = .inTx c)
+    (hStep : (step m (.finishSyncCommit ok)).2 = .ok effs) :
+    c.phase = .syncInFlight ∧ c.pendingRecordCount = 0 := by
+  rcases m with ⟨health, state⟩
+  simp only at hState
+  subst hState
+  dsimp only [step] at hStep
+  by_cases hp : health == .poisoned
+  · simp [hp] at hStep
+  · simp only [hp, Bool.false_eq_true, ↓reduceIte] at hStep
+    by_cases hbad : c.phase != .syncInFlight || c.pendingRecordCount != 0
+    · simp [hbad] at hStep
+    · simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hbad
+      exact hbad
+
 theorem inv_tx_3_sync_in_flight_rollback_poisons
     (m : TxMachine) (c : TxCore) (connId : Option Nat)
     (hState : m.state = .inTx c)
@@ -1011,7 +1073,20 @@ theorem inv_tx_3_sync_in_flight_rollback_poisons
   rcases m with ⟨health, state⟩
   simp only at hState
   subst hState
-  simp [step, TxCore.isActive, hPhase, hErr]
+  simp [step, hErr, hPhase]
+
+theorem inv_tx_3_sync_in_flight_other_conn_rollback_busy
+    (m : TxMachine) (c : TxCore) (otherConn : Nat)
+    (hState : m.state = .inTx c)
+    (_hPhase : c.phase = .syncInFlight)
+    (hOther : c.ownerConn ≠ some otherConn) :
+    step m (.rollback (some otherConn)) = (m, .err .busy) := by
+  have hNe : (c.ownerConn != some otherConn) = true := by
+    simp [hOther]
+  rcases m with ⟨health, state⟩
+  simp only at hState
+  subst hState
+  simp [step, checkActiveConn, hNe]
 
 /-! ### INV-TX-4: Poison Absorption -/
 
@@ -1046,7 +1121,9 @@ theorem inv_tx_4_poison_no_mutating_effects
   subst hPoison
   cases ev with
   | begin =>
-      cases state <;> simp [step]
+      cases state with
+      | idle => simp [step]
+      | inTx c => dsimp only [step]; split <;> simp
   | beginForConn connId =>
       simp [step]
   | beginVtab connId vtabId =>
@@ -1074,8 +1151,28 @@ theorem inv_tx_4_poison_no_mutating_effects
       | idle => simp [step]
       | inTx c => dsimp only [step]; split <;> simp
   | finishPrepare ok =>
-      cases state <;> simp [step]
+      cases state with
+      | idle => simp [step]
+      | inTx c => dsimp only [step]; split <;> simp
   | savepoint ownerConn spId isStmt checkPoison =>
+      cases state with
+      | idle =>
+          dsimp only [step]
+          split
+          · simp
+          · split <;> simp
+      | inTx c =>
+          dsimp only [step]
+          split
+          · simp
+          · split
+            · simp
+            · split
+              · simp
+              · split
+                · simp
+                · split <;> simp
+  | releaseSavepoint connId spId =>
       cases state with
       | idle =>
           dsimp only [step]
@@ -1085,57 +1182,51 @@ theorem inv_tx_4_poison_no_mutating_effects
           split
           · simp
           · split
-            · split
-              · simp
-              · split <;> simp
             · simp
-  | releaseSavepoint connId spId =>
-      cases state with
-      | idle => simp [step]
-      | inTx c =>
-          dsimp only [step]
-          split
-          · simp
-          · split
-            · simp
-            · split
-              · simp
-              · simp only [TxOutcome.effects]
-                split <;> simp
-  | rollbackToSavepoint connId spId =>
-      cases state with
-      | idle => simp [step]
-      | inTx c =>
-          dsimp only [step]
-          split
-          · simp
-          · split
-            · simp
-            · split
-              · split <;> simp
-              · simp
-  | planCommit connId deferSyncAllowed canGroup hasMeta bufExceeds =>
-      cases state with
-      | idle =>
-          dsimp only [step]
-          split
-          · split
-            · simp
-            · simp
-          · simp
-      | inTx c =>
-          dsimp only [step]
-          split
-          · simp
-          · split
-            · split
-              · simp
-              · simp
             · split
               · simp
               · split
                 · simp
+                · split
+                  · split <;> simp
+                  · simp only [TxOutcome.effects]
+                    split <;> simp
+  | rollbackToSavepoint connId spId =>
+      cases state with
+      | idle =>
+          dsimp only [step]
+          split <;> simp
+      | inTx c =>
+          dsimp only [step]
+          split
+          · simp
+          · split
+            · simp
+            · split
+              · simp
+              · split
+                · split <;> simp
                 · simp
+  | planCommit connId deferSyncAllowed canGroup hasMeta bufExceeds =>
+      cases state with
+      | idle =>
+          dsimp only [step]
+          split <;> simp
+      | inTx c =>
+          dsimp only [step]
+          split
+          · simp
+          · split
+            · simp
+            · split
+              · split
+                · simp
+                · simp
+              · split
+                · simp
+                · split
+                  · simp
+                  · simp
   | enterWalFlush deferSyncBarrier =>
       simp [step]
   | completeWalFlush mode =>
@@ -1145,13 +1236,7 @@ theorem inv_tx_4_poison_no_mutating_effects
           have hnf := hNotFlushing c rfl
           simp [step, hnf]
   | finishSyncCommit ok =>
-      cases state with
-      | idle => simp [step]
-      | inTx c =>
-          dsimp only [step]
-          by_cases hsf : c.phase == .syncInFlight
-          · simp [hsf]
-          · simp [hsf]
+      simp [step]
   | rollback connId =>
       cases state with
       | idle => simp [step]
@@ -1185,23 +1270,38 @@ theorem inv_tx_5_release_truncates_and_preserves_owner
   simp only at hState
   subst hState
   dsimp only [step] at hStep ⊢
-  by_cases ha : !c.isActive
-  · simp only [ha, ↓reduceIte]
-    exact ⟨c, rfl, Nat.le_refl _, rfl⟩
-  · simp only [ha, Bool.false_eq_true, ↓reduceIte] at hStep ⊢
-    cases hConn : checkActiveConn c connId with
-    | some e => simp [hConn] at hStep
-    | none =>
-        dsimp only
-        cases hF :
-            (match findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0 with
-             | some x => some x
-             | none => findFrameWithIdx? (fun s => decide (s.spId > spId)) c.savepoints 0) with
-        | none => exact ⟨c, rfl, Nat.le_refl _, rfl⟩
-        | some pf =>
-            refine ⟨_, rfl, ?_, rfl⟩
-            simp [TxCore.refreshStatementSavepointActive, List.length_take]
-            exact Nat.min_le_right _ _
+  cases hConn : checkActiveConn c connId with
+  | some e => simp [hConn] at hStep
+  | none =>
+      simp only [hConn] at hStep ⊢
+      by_cases hSync : (c.phase == .syncInFlight) = true
+      · simp [hSync] at hStep
+      · simp only [hSync, Bool.false_eq_true, ↓reduceIte] at hStep ⊢
+        by_cases ha : !c.isActive
+        · simp only [ha, ↓reduceIte]
+          exact ⟨c, rfl, Nat.le_refl _, rfl⟩
+        · simp only [ha, Bool.false_eq_true, ↓reduceIte] at hStep ⊢
+          by_cases hRes : (connId.isNone && decide (spId ≤ reservedSavepointCeil)) = true
+          · simp [hRes] at hStep
+          · simp only [hRes, Bool.false_eq_true, ↓reduceIte] at hStep ⊢
+            cases hF :
+                (if connId.isNone = true then
+                  findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0
+                 else
+                  match findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0 with
+                  | some x => some x
+                  | none => findFrameWithIdx? (fun s => decide (s.spId > spId)) c.savepoints 0) with
+            | none =>
+                dsimp only at hStep ⊢
+                by_cases hNone : connId.isNone = true
+                · simp [hNone] at hF
+                  simp [hNone, hF] at hStep
+                · simp only [hNone, Bool.false_eq_true, ↓reduceIte]
+                  exact ⟨c, rfl, Nat.le_refl _, rfl⟩
+            | some pf =>
+                refine ⟨_, rfl, ?_, rfl⟩
+                simp [TxCore.refreshStatementSavepointActive, List.length_take]
+                exact Nat.min_le_right _ _
 
 theorem inv_tx_5_rollback_to_restores_watermark
     (m : TxMachine) (c : TxCore) (connId : Option Nat) (spId : Int)
@@ -1209,7 +1309,7 @@ theorem inv_tx_5_rollback_to_restores_watermark
     (hState : m.state = .inTx c)
     (hFound : findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0 = some (pos, marker))
     (hStep : (step m (.rollbackToSavepoint connId spId)).2 = .ok effs)
-    (hRun : c.isActive = true ∨ c.phase = .flushingWal) :
+    (_hRun : c.isActive = true ∨ c.phase = .flushingWal) :
     ∃ c',
       (step m (.rollbackToSavepoint connId spId)).1.state = .inTx c' ∧
       c'.pendingRecordCount = marker.recordCount ∧
@@ -1223,13 +1323,34 @@ theorem inv_tx_5_rollback_to_restores_watermark
   simp only at hState
   subst hState
   dsimp only [step] at hStep ⊢
-  split at hStep
-  · contradiction
-  · have hNotSkip : (!c.isActive && c.phase != .flushingWal) = false := by
-      rcases hRun with h | h <;> simp [TxCore.isActive, h]
-    simp only [hNotSkip, Bool.false_eq_true, ↓reduceIte] at hStep ⊢
-    have hInvSp : (TxCore.invalidatePrepare c).savepoints = c.savepoints := rfl
-    simp only [hInvSp, hFound]
-    exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  cases hConn : checkActiveConn c connId with
+  | some e =>
+      simp [hConn] at hStep
+  | none =>
+      simp only [hConn] at hStep ⊢
+      by_cases hSync : (c.phase == .syncInFlight) = true
+      · simp [hSync] at hStep
+      · simp only [hSync, Bool.false_eq_true, ↓reduceIte] at hStep ⊢
+        by_cases hRes : (connId.isNone && decide (spId ≤ reservedSavepointCeil)) = true
+        · simp [hRes] at hStep
+        · have hInvSp : (TxCore.invalidatePrepare c).savepoints = c.savepoints := rfl
+          simp only [hRes, Bool.false_eq_true, ↓reduceIte, hInvSp, hFound]
+          exact ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem inv_tx_5_native_rollback_to_requires_exact_id (m : TxMachine) (c : TxCore) (spId : Int)
+    (hState : m.state = .inTx c)
+    (hActive : c.isActive = true)
+    (hMissing : findFrameWithIdx? (fun s => s.spId == spId) c.savepoints 0 = none) :
+    (step m (.rollbackToSavepoint none spId)).2 = .err (.unknownSavepoint spId) := by
+  rcases m with ⟨health, state⟩
+  simp only at hState
+  subst hState
+  dsimp only [step]
+  have hNotSync : (c.phase == .syncInFlight) = false := by
+    cases hc : c.phase <;> simp [TxCore.isActive, hc] at hActive ⊢
+  have hInvSp : (TxCore.invalidatePrepare c).savepoints = c.savepoints := rfl
+  by_cases hRes : spId ≤ reservedSavepointCeil
+  · simp [checkActiveConn, hNotSync, hRes]
+  · simp [checkActiveConn, hNotSync, hRes, hInvSp, hMissing]
 
 end AydbFormal.TxFsm

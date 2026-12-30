@@ -36,17 +36,39 @@ struct ReconcileBatchState {
     wrote_any_meta: bool,
 }
 
-/// Index id under which the completion marker is stored.
+/// Index id under which the UNIQUE completion marker is stored.
 pub(crate) const UNIQUE_MARKER_INDEX_ID: u16 = 0xFFFF;
 
-/// True for the index ids of UNIQUE columns (`0x8000 | column`), which excludes the marker id.
+/// Index id under which the declared secondary-index (`indexes='...'`) definition marker is stored.
+pub(crate) const SECONDARY_INDEX_MARKER_ID: u16 = 0xFFFE;
+
+/// True for the index ids of UNIQUE columns (`0x8000 | column`), excluding the marker ids.
 #[inline]
 pub(crate) fn is_unique_index_id(index_id: u16) -> bool {
-    index_id & 0x8000 != 0 && index_id != UNIQUE_MARKER_INDEX_ID
+    index_id & 0x8000 != 0
+        && index_id != UNIQUE_MARKER_INDEX_ID
+        && index_id != SECONDARY_INDEX_MARKER_ID
+}
+
+/// True for declared secondary-index ids (`1..0x8000`).
+#[inline]
+pub(crate) fn is_secondary_index_id(index_id: u16) -> bool {
+    index_id > 0 && index_id < 0x8000
 }
 
 pub(super) fn marker_key(table_id: u16) -> [u8; 5] {
     encode_secondary_index_prefix(table_id, UNIQUE_MARKER_INDEX_ID)
+}
+
+pub(super) fn secondary_marker_key(table_id: u16) -> [u8; 5] {
+    encode_secondary_index_prefix(table_id, SECONDARY_INDEX_MARKER_ID)
+}
+
+struct ReconcileTableCtx {
+    table_id: u16,
+    may_have_meta: bool,
+    is_capped: bool,
+    target_pred: fn(u16) -> bool,
 }
 
 /// The record that marks a table's UNIQUE index as complete for a given definition.
@@ -54,6 +76,14 @@ pub(super) fn marker_key(table_id: u16) -> [u8; 5] {
 pub(super) fn unique_marker_record(table_id: u16, value: Vec<u8>) -> WalRecord {
     WalRecord::PutInline {
         key: marker_key(table_id).to_vec(),
+        value,
+    }
+}
+
+/// The record that marks a table's declared secondary indexes (`indexes='...'`) as complete.
+pub(super) fn secondary_index_marker_record(table_id: u16, value: Vec<u8>) -> WalRecord {
+    WalRecord::PutInline {
+        key: secondary_marker_key(table_id).to_vec(),
         value,
     }
 }
@@ -138,15 +168,96 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         Ok(())
     }
 
-    fn plan_row_unique_reconcile(
+    /// The declared secondary-index definition marker visible in `view`, if any.
+    pub(crate) fn secondary_index_marker_view(
+        &self,
+        view: ReadView,
+        table_id: u16,
+    ) -> io::Result<Option<Vec<u8>>> {
+        Ok(
+            match self.lookup_raw_entry_view(view, &secondary_marker_key(table_id))? {
+                Some((_, IndexValue::Inline(value))) => Some(value),
+                _ => None,
+            },
+        )
+    }
+
+    /// Records a write to `table_id` using `unique_def` (`None` for no UNIQUE columns or native
+    /// `put_row`). Whenever a writer's UNIQUE definition differs from the previous writer's, bumps
+    /// the per-table generation so any in-progress chunked UNIQUE migration restarts from key 0.
+    pub(crate) fn note_table_unique_def_write(&mut self, table_id: u16, unique_def: Option<&[u8]>) {
+        let entry = self
+            .table_unique_def_writes
+            .entry(table_id)
+            .or_insert_with(|| (None, 1));
+        if entry.0.as_deref() != unique_def {
+            entry.0 = unique_def.map(std::sync::Arc::from);
+            entry.1 = entry.1.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Registers an active UNIQUE migration for `table_id` with `want_def` and returns the
+    /// current per-table UNIQUE-write generation (`>= 1`). If any writer with a different UNIQUE
+    /// definition wrote since the previous chunk, the returned generation differs from the
+    /// caller's saved generation (and the tracked definition resets to `want_def`).
+    pub(crate) fn observe_unique_migration_def_gen(
         &mut self,
         table_id: u16,
+        want_def: &[u8],
+    ) -> u64 {
+        let entry = self
+            .table_unique_def_writes
+            .entry(table_id)
+            .or_insert_with(|| (Some(std::sync::Arc::from(want_def)), 1));
+        if entry.0.as_deref() != Some(want_def) {
+            entry.0 = Some(std::sync::Arc::from(want_def));
+            entry.1 = entry.1.wrapping_add(1).max(1);
+        }
+        entry.1
+    }
+
+    /// Writes the declared secondary-index completion marker as one WAL batch.
+    pub(crate) fn write_secondary_index_marker(
+        &mut self,
+        table_id: u16,
+        value: Vec<u8>,
+        durability: WriteDurability,
+    ) -> io::Result<()> {
+        self.commit_wal_and_memtable(
+            vec![WalRecord::PutInline {
+                key: secondary_marker_key(table_id).to_vec(),
+                value,
+            }],
+            durability,
+        )?;
+        self.note_unique_marker_changed();
+        Ok(())
+    }
+
+    /// Removes the declared secondary-index completion marker.
+    pub(crate) fn remove_secondary_index_marker(
+        &mut self,
+        table_id: u16,
+        durability: WriteDurability,
+    ) -> io::Result<()> {
+        self.commit_wal_and_memtable(
+            vec![WalRecord::Delete {
+                key: secondary_marker_key(table_id).to_vec(),
+            }],
+            durability,
+        )?;
+        self.note_unique_marker_changed();
+        Ok(())
+    }
+
+    fn plan_row_index_reconcile(
+        &mut self,
+        ctx: &ReconcileTableCtx,
         pk: &[u8],
         desired: &[(u16, Vec<u8>)],
-        may_have_meta: bool,
-        is_capped: bool,
         known_row_value_len: Option<usize>,
     ) -> io::Result<Option<PlannedRowReconcile>> {
+        let table_id = ctx.table_id;
         super::validate_pk_len(pk)?;
         let row_key = if known_row_value_len.is_none() {
             let rk = encode_primary_row_key(table_id, pk);
@@ -158,7 +269,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             None
         };
         let meta_key = encode_row_meta_key(table_id, pk);
-        let lookup = if may_have_meta {
+        let lookup = if ctx.may_have_meta {
             self.get_row_meta_lookup(&meta_key)?
         } else {
             MetaLookup::Absent
@@ -173,7 +284,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 ));
             }
         };
-        if old_meta.is_none() && is_capped {
+        if old_meta.is_none() && ctx.is_capped {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "row of a capped table has no metadata; unique keys cannot be reconciled",
@@ -201,11 +312,11 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             }
         };
 
-        let (old_unique, mut keys): (Vec<_>, Vec<_>) = old_keys
+        let (old_target, mut keys): (Vec<_>, Vec<_>) = old_keys
             .into_iter()
-            .partition(|(id, _)| is_unique_index_id(*id));
+            .partition(|(id, _)| (ctx.target_pred)(*id));
         let mut records = Vec::new();
-        for pair in &old_unique {
+        for pair in &old_target {
             if !desired.contains(pair) {
                 records.push(WalRecord::Delete {
                     key: encode_secondary_index_key(table_id, pair.0, &pair.1, pk),
@@ -216,7 +327,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             if keys.contains(pair) {
                 continue;
             }
-            if !old_unique.contains(pair) {
+            if !old_target.contains(pair) {
                 if pair.1.len() > u16::MAX as usize {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -317,7 +428,29 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         rows: &[UniqueReconcileItem],
         durability: WriteDurability,
     ) -> io::Result<usize> {
+        self.reconcile_index_keys_batch_inner(table_id, rows, durability, is_unique_index_id)
+    }
+
+    /// Reconciles declared secondary-index entries (`1..0x8000`) for a batch of live rows while
+    /// leaving `UNIQUE` index entries untouched.
+    pub(crate) fn reconcile_secondary_indexes_batch(
+        &mut self,
+        table_id: u16,
+        rows: &[UniqueReconcileItem],
+        durability: WriteDurability,
+    ) -> io::Result<usize> {
+        self.reconcile_index_keys_batch_inner(table_id, rows, durability, is_secondary_index_id)
+    }
+
+    fn reconcile_index_keys_batch_inner(
+        &mut self,
+        table_id: u16,
+        rows: &[UniqueReconcileItem],
+        durability: WriteDurability,
+        target_pred: fn(u16) -> bool,
+    ) -> io::Result<usize> {
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
         let drained_for_table =
             !self.tx_state.is_active() && self.has_pending_corrupt_evictions_for_table(table_id);
@@ -338,17 +471,21 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             usize::MAX
         };
 
+        let ctx = ReconcileTableCtx {
+            table_id,
+            may_have_meta,
+            is_capped,
+            target_pred,
+        };
         let mut state = ReconcileBatchState::default();
         let mut reconciled_rows = 0usize;
 
         let res: io::Result<()> = (|| {
             for (pk, row_value_len, desired) in rows {
-                let Some(planned) = self.plan_row_unique_reconcile(
-                    table_id,
+                let Some(planned) = self.plan_row_index_reconcile(
+                    &ctx,
                     pk,
                     desired,
-                    may_have_meta,
-                    is_capped,
                     (!drained_for_table).then_some(*row_value_len),
                 )?
                 else {

@@ -321,10 +321,26 @@ impl TxState {
         matches!(self, Self::InTx { core, .. } if core.is_active())
     }
 
-    /// True whenever a transaction is present, including [`super::tx_fsm::TxPhase::FlushingWal`].
+    /// True whenever a transaction is present, including `FlushingWal` and `SyncInFlight`.
     #[inline]
     pub(super) fn is_in_tx(&self) -> bool {
         !matches!(self, Self::Idle)
+    }
+
+    #[inline]
+    pub(super) fn is_sync_in_flight(&self) -> bool {
+        matches!(self, Self::InTx { core, .. } if core.is_sync_in_flight())
+    }
+
+    /// Returns the transaction payload when a flush or compaction must defer until commit.
+    /// Includes `SyncInFlight` (the WAL batch is already appended and its overlay is unpublished),
+    /// while excluding `FlushingWal` so `RingFull` WAL rotations can flush without deferring.
+    #[inline]
+    pub(super) fn deferrable_tx_mut(&mut self) -> Option<&mut ActiveTxData> {
+        match self {
+            Self::InTx { core, data } if !core.is_flushing_wal() => Some(data),
+            Self::Idle | Self::InTx { .. } => None,
+        }
     }
 
     #[inline]
@@ -332,14 +348,6 @@ impl TxState {
         match self {
             Self::InTx { core, .. } => Some(core),
             Self::Idle => None,
-        }
-    }
-
-    #[inline]
-    pub(super) fn active_core(&self) -> Option<&TxCore> {
-        match self {
-            Self::InTx { core, .. } if core.is_active() => Some(core),
-            Self::Idle | Self::InTx { .. } => None,
         }
     }
 
@@ -752,10 +760,21 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         outcome.map(|effects| (effects, taken))
     }
 
-    /// Returns `true` if an explicit or savepoint-backed transaction is currently active.
+    /// Returns `true` if an explicit or savepoint-backed transaction is currently open,
+    /// including while its WAL flush or sync barrier is in flight.
     #[inline]
     pub fn in_active_transaction(&self) -> bool {
-        self.tx_state.is_active()
+        self.tx_state.is_in_tx()
+    }
+
+    /// Returns `Err(Other)` (`TxError::InvalidPhase`) when a deferred device sync barrier is in
+    /// flight and no concurrent mutation may alter WAL, blobs, or table metadata.
+    #[inline]
+    pub(super) fn check_not_sync_in_flight(&self) -> io::Result<()> {
+        if self.tx_state.is_sync_in_flight() {
+            return Err(self.tx_error_to_io(TxError::InvalidPhase));
+        }
+        Ok(())
     }
 
     /// Begins an explicit batch transaction (`BEGIN`). Subsequent mutations apply immediately to
@@ -770,6 +789,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// Returns `io::ErrorKind::WouldBlock` (`SQLITE_BUSY`) if another connection already holds
     /// an active transaction on this `StorageEngine`.
     pub fn begin_transaction_for_conn(&mut self, conn_id: usize) -> io::Result<()> {
+        if !self.tx_state.is_in_tx() {
+            self.drain_corrupt_evictions()?;
+        }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.apply_tx_event(TxEvent::BeginForConn { conn_id })
             .map(|_| ())
@@ -784,6 +806,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         conn_id: usize,
         vtab_id: usize,
     ) -> io::Result<()> {
+        if !self.tx_state.is_in_tx() {
+            self.drain_corrupt_evictions()?;
+        }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.apply_tx_event(TxEvent::BeginVtab { conn_id, vtab_id })
             .map(|_| ())
@@ -831,18 +856,20 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         true
     }
 
-    /// Whether `conn_id` has a transaction open in the engine (it has written since `BEGIN`).
+    /// Whether `conn_id` has a transaction open in the engine (it has written since `BEGIN`,
+    /// including while flushing to the WAL or awaiting its device sync barrier).
     pub(crate) fn conn_has_open_transaction(&self, conn_id: usize) -> bool {
         self.tx_state
-            .active_core()
+            .core()
             .is_some_and(|core| core.owner_conn() == Some(conn_id))
     }
 
     /// Checks whether `conn_id` is permitted to mutate this `StorageEngine`.
-    /// Returns `io::ErrorKind::WouldBlock` (`SQLITE_BUSY`) if another connection holds an active transaction.
+    /// Returns `io::ErrorKind::WouldBlock` (`SQLITE_BUSY`) if another connection holds an active
+    /// or in-flight-sync transaction.
     #[inline]
     pub fn check_write_allowed_for_conn(&self, conn_id: usize) -> io::Result<()> {
-        if let Some(core) = self.tx_state.active_core() {
+        if let Some(core) = self.tx_state.core() {
             if core.owner_conn() != Some(conn_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -989,6 +1016,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 buf_len_exceeds_chunk: false,
             }) {
                 Ok(res) => res,
+                Err(err @ (TxError::Busy | TxError::InvalidPhase)) => {
+                    return Err(self.tx_error_to_io(err));
+                }
                 Err(err) => {
                     let io_err = self.tx_error_to_io(err);
                     let _ = self.rollback_transaction();
@@ -1067,6 +1097,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             && self.tx_state.active_tx().is_some_and(|tx| {
                 tx.dropped_tables.is_empty()
                     && !tx.quotas_modified
+                    && !tx.unique_marker_modified
                     && !tx.deferred_flush
                     && !tx.deferred_compact
             });
@@ -1082,7 +1113,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             buf_len_exceeds_chunk,
         }) {
             Ok(res) => res,
-            Err(TxError::Busy) => return Err(self.tx_error_to_io(TxError::Busy)),
+            Err(err @ (TxError::Busy | TxError::InvalidPhase)) => {
+                return Err(self.tx_error_to_io(err));
+            }
             Err(err) => {
                 let io_err = self.tx_error_to_io(err);
                 let _ = self.rollback_transaction();
@@ -1203,6 +1236,12 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 self.wal_links.sync_flushed(target);
                 self.absorb_durable_through(target);
                 self.commit_gate.mark_durable(target, true);
+                if !self.tx_state.is_in_tx() && !self.is_poisoned() {
+                    if let Err(e) = self.drain_corrupt_evictions() {
+                        self.record_maintenance_failure(&e);
+                    }
+                    self.maybe_auto_flush_and_compact();
+                }
                 // Safe point unless another transaction is active (checked by the callee).
                 self.run_due_auto_compaction();
                 Ok(())
@@ -1514,6 +1553,11 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         if let Some(data) = taken {
             self.restore_aborted_tx_data(data);
         }
+        if !self.tx_state.is_in_tx() && !self.is_poisoned() {
+            if let Err(e) = self.drain_corrupt_evictions() {
+                self.record_maintenance_failure(&e);
+            }
+        }
         Ok(())
     }
 
@@ -1609,6 +1653,8 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// savepoint is the one that started the transaction). The savepoints below it were opened
     /// before the table had any state in the transaction, so each of them stands for the
     /// transaction's start (see [`Self::rollback_to_savepoint`]).
+    /// Opens a native transaction savepoint. Reserved internal IDs (`<= STATEMENT_SAVEPOINT + 1`)
+    /// are rejected by `tx_fsm::step`.
     pub fn savepoint(&mut self, sp_id: i32) {
         let _ = self.savepoint_inner(None, sp_id, false, 0, false);
     }
@@ -1822,7 +1868,10 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             Self::collect_table_ids_from_undo_suffix(&tx.overlay.undo, undo_target_len)
         });
         self.bump_table_epochs_for_ids(&tids);
-        self.next_lsn = st.next_lsn;
+        // Never rewind `next_lsn` below `checkpoint_lsn + 1`: a RingFull rotation during
+        // `FlushingWal` may already have persisted a higher `checkpoint_lsn`.
+        let min_lsn = self.meta_mgr().state().checkpoint_lsn.saturating_add(1);
+        self.next_lsn = st.next_lsn.max(min_lsn);
         let (Some(tx), std_blobs, lru_blobs) = (
             self.tx_state.any_tx_mut(),
             &mut self.std_blobs,
@@ -1937,7 +1986,10 @@ impl<FS: PlatformFs> StorageEngine<FS> {
 
     fn restore_engine_meta_from_snapshot(&mut self, snap: &TxMetaSnapshot) {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        self.next_lsn = snap.next_lsn;
+        // Never rewind `next_lsn` below `checkpoint_lsn + 1`: a RingFull rotation during
+        // `FlushingWal` may already have persisted a higher `checkpoint_lsn`.
+        let min_lsn = self.meta_mgr().state().checkpoint_lsn.saturating_add(1);
+        self.next_lsn = snap.next_lsn.max(min_lsn);
         for (&seq, b) in &mut self.std_blobs {
             let (snap_len, snap_dead) = snap.std_blobs.get(&seq).copied().unwrap_or((0, 0));
             let aborted = b.file_len.saturating_sub(snap_len);
@@ -2105,6 +2157,18 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             }
 
             if raw_buf.len() <= MAX_WAL_CHUNK_BYTES {
+                // Only grow the WAL when this single batch exceeds the entire empty ring capacity
+                // (for instance after an `InternalBypass` append invalidated prior sizing).
+                let required_sectors =
+                    (raw_buf.len() / crate::wal::EST_WAL_SECTOR_USABLE_BYTES) + 2;
+                let total_sectors = match durability {
+                    WriteDurability::SyncTransactional => self.sync_wal().total_sectors(),
+                    WriteDurability::BufferedFast => self.buf_wal().total_sectors(),
+                };
+                if required_sectors > total_sectors {
+                    self.healthy()?
+                        .ensure_wal_min_size(durability, checked_wal_bytes(required_sectors)?)?;
+                }
                 return self.finalize_and_append_tx_buf(durability, record_count, &mut raw_buf);
             }
 

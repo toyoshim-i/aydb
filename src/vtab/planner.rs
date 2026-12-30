@@ -149,10 +149,7 @@ impl DecodedPlan {
             }
             Self::PkRange(range) => PLAN_PK_RANGE | (range_flags_bits(range) << 8),
             Self::SecondaryRange { index_id, range } => {
-                let flags = range_flags_bits(RangePlan {
-                    reverse: false,
-                    ..range
-                });
+                let flags = range_flags_bits(range);
                 PLAN_SECONDARY_RANGE
                     | (((index_id as c_int) & 0xFFFF) << 8)
                     | ((flags & 0x7F) << 24)
@@ -334,6 +331,39 @@ impl AydbVTab {
             true
         } else {
             self.unique_ready.invalidate();
+            false
+        }
+    }
+
+    pub(in crate::vtab) fn is_secondary_index_ready_for_plan(&self) -> bool {
+        let Some(want) = self.secondary_index_marker.as_deref() else {
+            return false;
+        };
+        let Ok(eng) = self.engine.read() else {
+            return false;
+        };
+        if eng.conn_has_open_transaction(self.conn_id()) && eng.unique_marker_modified_in_tx() {
+            return eng
+                .secondary_index_marker_view(crate::engine::ReadView::Owner, self.table_id)
+                .ok()
+                .flatten()
+                .is_some_and(|found| found.as_slice() == want);
+        }
+        let marker_gen = eng.unique_marker_gen();
+        if self.secondary_ready.is_ready_for(marker_gen) {
+            return true;
+        }
+        let marked = eng
+            .secondary_index_marker_view(crate::engine::ReadView::Committed, self.table_id)
+            .ok()
+            .flatten()
+            .is_some_and(|found| found.as_slice() == want);
+        if marked && marker_gen != 0 {
+            self.secondary_ready
+                .latch_if_committed(marker_gen, !eng.unique_marker_modified_in_tx());
+            true
+        } else {
+            self.secondary_ready.invalidate();
             false
         }
     }
@@ -574,32 +604,39 @@ fn plan_range_scan(
         });
     }
 
-    for &(sec_col_idx, index_id) in &vtab.secondary_indexes {
-        let sec_bounds = scan_range_bounds(
-            constraints,
-            sec_col_idx as i32,
-            vtab.col_collations[sec_col_idx],
-            matches_collation,
-        );
-        if sec_bounds.lower.is_some() || sec_bounds.upper.is_some() {
-            let bounded = sec_bounds.lower.is_some() && sec_bounds.upper.is_some();
-            let ob_consumed = sec_range_consumes_order_by(order_by, sec_col_idx, vtab.pk_col_idx);
-            let cost = match (bounded, ob_consumed) {
-                (true, true) => 25.0,
-                (true, false) => 30.0,
-                (false, true) => 100.0,
-                (false, false) => 120.0,
-            };
-            if best_range.as_ref().is_none_or(|prev| cost < prev.cost) {
-                best_range = Some(RangeCandidate {
-                    sec_index_id: Some(index_id),
-                    lower: sec_bounds.lower,
-                    upper: sec_bounds.upper,
-                    ob_consumed,
-                    reverse: false,
-                    cost,
-                    rows: if bounded { 16 } else { 128 },
-                });
+    if !vtab.secondary_indexes.is_empty() {
+        let mut sec_ready: Option<bool> = None;
+        for &(sec_col_idx, index_id) in &vtab.secondary_indexes {
+            let sec_bounds = scan_range_bounds(
+                constraints,
+                sec_col_idx as i32,
+                vtab.col_collations[sec_col_idx],
+                matches_collation,
+            );
+            if sec_bounds.lower.is_some() || sec_bounds.upper.is_some() {
+                if !*sec_ready.get_or_insert_with(|| vtab.is_secondary_index_ready_for_plan()) {
+                    break;
+                }
+                let bounded = sec_bounds.lower.is_some() && sec_bounds.upper.is_some();
+                let ob_consumed =
+                    sec_range_consumes_order_by(order_by, sec_col_idx, vtab.pk_col_idx);
+                let cost = match (bounded, ob_consumed) {
+                    (true, true) => 25.0,
+                    (true, false) => 30.0,
+                    (false, true) => 100.0,
+                    (false, false) => 120.0,
+                };
+                if best_range.as_ref().is_none_or(|prev| cost < prev.cost) {
+                    best_range = Some(RangeCandidate {
+                        sec_index_id: Some(index_id),
+                        lower: sec_bounds.lower,
+                        upper: sec_bounds.upper,
+                        ob_consumed,
+                        reverse: false,
+                        cost,
+                        rows: if bounded { 16 } else { 128 },
+                    });
+                }
             }
         }
     }
@@ -631,7 +668,10 @@ fn plan_range_scan(
                 lower_inclusive,
                 upper_inclusive,
                 keys_only: can_use_keys_only,
-                reverse: false,
+                // Secondary range scans are always ascending; reuse this flag bit to record
+                // whether `orderByConsumed = 1` was promised so `xFilter` can request a
+                // re-prepare (`SQLITE_SCHEMA`) if the secondary index marker changed meanwhile.
+                reverse: winner.ob_consumed,
             },
         }
         .encode(),
@@ -699,30 +739,34 @@ fn select_best_index(
         }
     }
 
-    // 3. Check for usable equality constraint (`=`) on a Secondary Index column
-    if let Some((i, index_id, ob_consumed)) =
-        find_best_eq_candidate(vtab, matches_collation, constraints, order_by, |col_idx| {
-            vtab.secondary_indexes
-                .iter()
-                .find(|&&(c, _)| c == col_idx)
-                .map(|&(_, id)| id)
-        })
-    {
-        // Do not set `omit = 1` on secondary index lookups so SQLite verifies the
-        // exact column type and value (`NULL` vs `""` vs `X''`).
-        return SelectedBestIndexPlan {
-            idx_num: DecodedPlan::SecondaryEq {
-                index_id,
-                keys_only: can_use_keys_only,
+    // 3. Check for usable equality constraint (`=`) on a trusted Secondary Index column
+    if !vtab.secondary_indexes.is_empty() {
+        if let Some((i, index_id, ob_consumed)) =
+            find_best_eq_candidate(vtab, matches_collation, constraints, order_by, |col_idx| {
+                vtab.secondary_indexes
+                    .iter()
+                    .find(|&&(c, _)| c == col_idx)
+                    .map(|&(_, id)| id)
+            })
+        {
+            if vtab.is_secondary_index_ready_for_plan() {
+                // Do not set `omit = 1` on secondary index lookups so SQLite verifies the
+                // exact column type and value (`NULL` vs `""` vs `X''`).
+                return SelectedBestIndexPlan {
+                    idx_num: DecodedPlan::SecondaryEq {
+                        index_id,
+                        keys_only: can_use_keys_only,
+                    }
+                    .encode(),
+                    idx_flags: None,
+                    order_by_consumed: ob_consumed,
+                    estimated_cost: if ob_consumed { 4.5 } else { 5.0 },
+                    estimated_rows: 4,
+                    used_constraints: [i, 0],
+                    num_used: 1,
+                };
             }
-            .encode(),
-            idx_flags: None,
-            order_by_consumed: ob_consumed,
-            estimated_cost: if ob_consumed { 4.5 } else { 5.0 },
-            estimated_rows: 4,
-            used_constraints: [i, 0],
-            num_used: 1,
-        };
+        }
     }
 
     // 4. Compare usable range constraints (`>`, `>=`, `<`, `<=`) across PK and Secondary

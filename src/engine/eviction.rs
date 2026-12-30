@@ -41,6 +41,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// Registers or updates a Capped Table with a strict `max_bytes` quota and automatic LRU eviction.
     pub fn register_capped_table(&mut self, table_id: u16, max_bytes: u64) -> io::Result<()> {
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
         let prev_has_row_meta = self.table_has_row_meta.get(&table_id).copied();
         self.table_has_row_meta.insert(table_id, true);
@@ -50,7 +51,8 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             .entry(table_id)
             .or_insert_with(|| CappedTableState::new(table_id, max_bytes));
         entry.max_bytes = max_bytes;
-        let restore_on_err = |this: &mut Self| {
+        let mut wrote_any_meta = false;
+        let restore_on_err = |this: &mut Self, wrote_any_meta: bool| {
             match prev_max {
                 Some(old_max) => {
                     if let Some(ct) = this.capped_tables.get_mut(&table_id) {
@@ -61,22 +63,26 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                     this.capped_tables.remove(&table_id);
                 }
             }
-            match prev_has_row_meta {
-                Some(v) => {
-                    this.table_has_row_meta.insert(table_id, v);
-                }
-                None => {
-                    this.table_has_row_meta.remove(&table_id);
+            if wrote_any_meta {
+                this.table_has_row_meta.insert(table_id, true);
+            } else {
+                match prev_has_row_meta {
+                    Some(v) => {
+                        this.table_has_row_meta.insert(table_id, v);
+                    }
+                    None => {
+                        this.table_has_row_meta.remove(&table_id);
+                    }
                 }
             }
         };
         if prev_max.is_none() {
             let res = {
                 let mut guard = super::ReconcilingCappedGuard::enter(self, table_id);
-                guard.reconcile_single_capped_table(table_id)
+                guard.reconcile_single_capped_table_inner(table_id, true, &mut wrote_any_meta)
             };
             if let Err(e) = res {
-                restore_on_err(self);
+                restore_on_err(self, wrote_any_meta);
                 return Err(e);
             }
         }
@@ -87,7 +93,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 .map_or(0, |ct| ct.current_logical_bytes);
             if let Err(e) = self.evict_until_within_quota(table_id, WriteDurability::BufferedFast) {
                 if !self.is_poisoned() {
-                    restore_on_err(self);
+                    restore_on_err(self, wrote_any_meta);
                 }
                 return Err(e);
             }
@@ -114,7 +120,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             if evicted || !same_registrations {
                 if let Err(e) = self.persist_table_quotas(quota_metas) {
                     if !self.is_poisoned() {
-                        restore_on_err(self);
+                        restore_on_err(self, wrote_any_meta);
                     }
                     return Err(e);
                 }
@@ -124,6 +130,29 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 tx.quotas_modified = true;
                 let _ = self.apply_tx_event(super::tx_fsm::TxEvent::InvalidatePrepare);
             }
+        }
+        Ok(())
+    }
+
+    /// Removes any stale capped-table quota left on `table_id` when a brand-new uncapped table
+    /// explicitly claims that ID.
+    pub(crate) fn clear_stale_capped_table(&mut self, table_id: u16) -> io::Result<()> {
+        self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
+        let Some(prev) = self.capped_tables.remove(&table_id) else {
+            return Ok(());
+        };
+        if !self.tx_state.is_active() {
+            let quota_metas = self.build_quota_metas();
+            if let Err(e) = self.persist_table_quotas(quota_metas) {
+                if !self.is_poisoned() {
+                    self.capped_tables.insert(table_id, prev);
+                }
+                return Err(e);
+            }
+        } else if let Some(tx) = self.tx_state.active_tx_mut() {
+            tx.quotas_modified = true;
+            let _ = self.apply_tx_event(super::tx_fsm::TxEvent::InvalidatePrepare);
         }
         Ok(())
     }
@@ -161,7 +190,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     }
 
     pub(super) fn eager_promote_lru_on_read(&mut self, table_id: u16, pk: &[u8]) -> io::Result<()> {
-        if self.tx_state.is_active() {
+        if self.tx_state.is_in_tx() {
             self.access_tracker.record_read_hit(table_id, pk);
             return Ok(());
         }
@@ -215,6 +244,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     ) -> io::Result<()> {
         const EVICT_SCAN_WINDOW: usize = 64;
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
 
         let max_window_wal_bytes = if !self.tx_state.is_active() {
@@ -589,9 +619,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         Ok(())
     }
 
-    fn flush_reconcile_repairs(&mut self, batch: &mut ReconcileRepairBatch) -> io::Result<()> {
+    fn flush_reconcile_repairs(&mut self, batch: &mut ReconcileRepairBatch) -> io::Result<bool> {
         if batch.missing_records.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let records = core::mem::take(&mut batch.missing_records);
         if let Err(e) = self.commit_wal_and_memtable_core(
@@ -610,11 +640,12 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         for m_ptr in batch.dead_meta_ptrs.drain(..) {
             self.record_dead_blob_bytes(&m_ptr);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn reconcile_single_capped_table(&mut self, tid: u16) -> io::Result<()> {
-        self.reconcile_single_capped_table_inner(tid, true)
+        let mut wrote_any = false;
+        self.reconcile_single_capped_table_inner(tid, true, &mut wrote_any)
             .map(|_| ())
     }
 
@@ -704,7 +735,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         if !batch.missing_records.is_empty()
             && batch.batch_est_bytes.saturating_add(row_est) > batch.max_batch_wal_bytes
         {
-            self.flush_reconcile_repairs(batch)?;
+            if self.flush_reconcile_repairs(batch)? {
+                batch.wrote_any_meta = true;
+            }
         }
         let rec_start = batch.missing_records.len();
         batch.missing_records.push(lru_rec);
@@ -735,6 +768,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         &mut self,
         tid: u16,
         apply_repairs: bool,
+        wrote_any_meta: &mut bool,
     ) -> io::Result<bool> {
         const RECONCILE_BATCH_SIZE: usize = 512;
         let max_batch_wal_bytes =
@@ -783,6 +817,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 dead_meta_ptrs: Vec::new(),
                 batch_est_bytes: 0,
                 max_batch_wal_bytes,
+                wrote_any_meta: false,
             };
 
             for (key, val_len) in row_batch {
@@ -829,7 +864,11 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             }
 
             if apply_repairs {
-                self.flush_reconcile_repairs(&mut batch)?;
+                let flushed = self.flush_reconcile_repairs(&mut batch);
+                if batch.wrote_any_meta || matches!(flushed, Ok(true)) {
+                    *wrote_any_meta = true;
+                }
+                flushed?;
             }
         }
 
@@ -848,7 +887,8 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         let table_ids: Vec<u16> = self.capped_tables.keys().copied().collect();
         let mut any_needs_repair = false;
         for tid in table_ids {
-            if self.reconcile_single_capped_table_inner(tid, false)? {
+            let mut wrote_any = false;
+            if self.reconcile_single_capped_table_inner(tid, false, &mut wrote_any)? {
                 any_needs_repair = true;
             }
         }
@@ -973,4 +1013,5 @@ struct ReconcileRepairBatch {
     dead_meta_ptrs: Vec<BlobPtr>,
     batch_est_bytes: usize,
     max_batch_wal_bytes: usize,
+    wrote_any_meta: bool,
 }

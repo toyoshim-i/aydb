@@ -67,11 +67,38 @@ fn committed_marker_gen_for_latch<FS: PlatformFs>(eng: &StorageEngine<FS>) -> u6
     }
 }
 
+/// Persistent resume cursor and invalidation watermarks carried across chunked `xBegin` calls.
+#[derive(Debug, Default)]
+pub(crate) struct MigrationCursor {
+    pub(crate) last_pk: Option<Vec<u8>>,
+    pub(crate) expected_marker_gen: Option<u64>,
+    pub(crate) expected_def_gen: Option<u64>,
+}
+
 /// Runs the migration until the budget is spent. `cursor` is the last primary key done.
+#[cfg(test)]
 pub(crate) fn migrate<FS: PlatformFs>(
     engine: &RwLock<StorageEngine<FS>>,
     p: &Params<'_>,
     cursor: &mut Option<Vec<u8>>,
+) -> Outcome {
+    let mut state = MigrationCursor {
+        last_pk: cursor.take(),
+        expected_marker_gen: None,
+        expected_def_gen: None,
+    };
+    let out = migrate_with_cursor(engine, p, &mut state);
+    *cursor = state.last_pk;
+    out
+}
+
+/// Runs the migration until the budget is spent, preserving invalidation watermarks across
+/// `Outcome::Incomplete` calls so concurrent marker changes or mismatched-schema writes between
+/// `xBegin` invocations always reset `cursor.last_pk` to `None`.
+pub(crate) fn migrate_with_cursor<FS: PlatformFs>(
+    engine: &RwLock<StorageEngine<FS>>,
+    p: &Params<'_>,
+    cursor: &mut MigrationCursor,
 ) -> Outcome {
     let empty_def = p.def.is_empty();
     let want = (!empty_def).then(|| p.def.marker_value());
@@ -104,8 +131,26 @@ pub(crate) fn migrate<FS: PlatformFs>(
             };
         }
         let want = want.as_ref().expect("non-empty unique def has a marker");
+        // If another connection wrote/cleared a marker or mutated `table_id` using a different
+        // UNIQUE definition (including raw `put_row` or a non-UNIQUE connection while the marker
+        // was already `None`), restart from the beginning rather than skipping earlier keys.
+        let cur_marker_gen = eng.unique_marker_gen();
+        let cur_def_gen = eng.observe_unique_migration_def_gen(p.table_id, want);
+        if cursor.last_pk.is_some()
+            && (cursor
+                .expected_marker_gen
+                .is_some_and(|exp| exp != cur_marker_gen)
+                || cursor
+                    .expected_def_gen
+                    .is_some_and(|exp| exp != cur_def_gen))
+        {
+            cursor.last_pk = None;
+        }
+        cursor.expected_marker_gen = Some(cur_marker_gen);
+        cursor.expected_def_gen = Some(cur_def_gen);
         match eng.unique_marker_view(ReadView::Committed, p.table_id) {
             Ok(Some(found)) if found == *want => {
+                cursor.last_pk = None;
                 return Outcome::Complete(committed_marker_gen_for_latch(&eng));
             }
             Ok(Some(_)) => {
@@ -114,7 +159,8 @@ pub(crate) fn migrate<FS: PlatformFs>(
                 {
                     return Outcome::Failed(e);
                 }
-                *cursor = None;
+                cursor.expected_marker_gen = Some(eng.unique_marker_gen());
+                cursor.last_pk = None;
             }
             Ok(None) => {}
             Err(e) => return Outcome::Failed(e),
@@ -127,7 +173,7 @@ pub(crate) fn migrate<FS: PlatformFs>(
         }
         let batch = eng.scan_table_batch(
             p.table_id,
-            cursor.as_deref().map(|pk| (pk, false)),
+            cursor.last_pk.as_deref().map(|pk| (pk, false)),
             None,
             p.chunk_rows,
         );
@@ -150,9 +196,9 @@ pub(crate) fn migrate<FS: PlatformFs>(
         }
         done += p.chunk_rows;
         match next {
-            Some(pk) => *cursor = Some(pk),
+            Some(pk) => cursor.last_pk = Some(pk),
             None => {
-                *cursor = None;
+                cursor.last_pk = None;
                 if let Err(e) = eng.write_unique_marker(p.table_id, want.clone(), p.durability) {
                     return Outcome::Failed(e);
                 }

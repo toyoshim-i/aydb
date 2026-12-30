@@ -406,9 +406,10 @@ mod health {
 
         #[inline]
         pub(super) fn active_std_needs_roll(&self, needed: u64, max_bytes: u64) -> bool {
+            let cap = max_bytes.min(u32::MAX as u64);
             self.active_std_writer
                 .as_ref()
-                .map(|w| w.current_len() > 0 && w.current_len().saturating_add(needed) > max_bytes)
+                .map(|w| w.current_len() > 0 && w.current_len().saturating_add(needed) > cap)
                 .unwrap_or(true)
         }
 
@@ -419,9 +420,10 @@ mod health {
             needed: u64,
             max_bytes: u64,
         ) -> bool {
+            let cap = max_bytes.min(u32::MAX as u64);
             self.active_lru_writers
                 .get(&table_id)
-                .map(|w| w.current_len() > 0 && w.current_len().saturating_add(needed) > max_bytes)
+                .map(|w| w.current_len() > 0 && w.current_len().saturating_add(needed) > cap)
                 .unwrap_or(true)
         }
 
@@ -914,6 +916,8 @@ pub(in crate::engine) struct TrackedLruBlob<F: PlatformFile> {
     pub(in crate::engine) dead_bytes: u64,
 }
 
+pub(in crate::engine) type TableUniqueDefWrite = (Option<Arc<[u8]>>, u64);
+
 /// Unified Phase 1 Storage Engine.
 pub struct StorageEngine<FS: PlatformFs> {
     pub(in crate::engine) engine_id: u64,
@@ -980,8 +984,12 @@ pub struct StorageEngine<FS: PlatformFs> {
     pub(in crate::engine) in_flight_autocommit_blob_starts: Vec<(BlobKind, u16, u64, u64)>,
     /// Registry of active virtual tables (`table_id -> table_name`) preventing duplicate `table_id` sharing.
     pub(in crate::engine) active_vtab_ids: HashMap<u16, Arc<str>>,
-    /// Monotonic generation bumped whenever any persisted UNIQUE completion marker changes.
+    /// Monotonic generation bumped whenever any persisted UNIQUE or secondary-index marker changes.
     pub(in crate::engine) unique_marker_gen: u64,
+    /// Per-table `(last_writer_unique_def, gen)` tracking schema-mismatched writes while a
+    /// chunked UNIQUE migration is in progress so a concurrent writer with a different UNIQUE
+    /// definition (or a raw native `put_row`) forces the migrating cursor to restart from key 0.
+    pub(in crate::engine) table_unique_def_writes: HashMap<u16, TableUniqueDefWrite>,
     /// Monotonic registration token counter for live virtual table instances.
     pub(in crate::engine) next_vtab_token: u64,
     /// Live virtual table holder tokens per `table_id` (reference-counted across connections).
@@ -1306,7 +1314,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 durability,
                 known_absent,
             },
-        )
+        )?;
+        self.note_table_unique_def_write(table_id, None);
+        Ok(())
     }
 
     fn prepare_row_mutation(
@@ -1447,6 +1457,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             known_absent,
         } = opts;
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
         self.drain_corrupt_evictions()?;
         let PreparedRowMutation {
@@ -1669,6 +1680,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         durability: WriteDurability,
     ) -> io::Result<bool> {
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
         self.drain_corrupt_evictions()?;
         validate_pk_len(pk)?;
@@ -1830,7 +1842,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             return;
         }
         if cx.eager_ok
-            && !self.tx_state.is_active()
+            && !self.tx_state.is_in_tx()
             && self.config.lru_read_tracking == LruReadTrackingMode::EagerWriteOnRead
             && matches!(cx.src, ReadSource::Owner | ReadSource::Snapshot(_))
         {
@@ -1878,7 +1890,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         &self,
         cx: &ReadCtx<'_, FS::File>,
     ) -> io::Result<()> {
-        if cx.src.is_owner() && self.tx_state.is_active() && self.any_blob_unflushed() {
+        if cx.src.is_owner() && self.tx_state.is_in_tx() && self.any_blob_unflushed() {
             cx.need_flush.set(true);
             return Err(io::Error::other(NEED_FLUSH_MSG));
         }
@@ -1892,7 +1904,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     pub fn read_view_for_conn(&self, conn_id: usize) -> ReadView {
         if self
             .tx_state
-            .active_core()
+            .core()
             .is_some_and(|core| core.owner_conn() != Some(conn_id))
         {
             return ReadView::Committed;
@@ -1908,7 +1920,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         if self.read_view_for_conn(conn_id) == ReadView::Committed {
             return false;
         }
-        self.tx_state.is_active()
+        self.tx_state.is_in_tx()
             || (self.config.lru_read_tracking == LruReadTrackingMode::EagerWriteOnRead
                 && self.capped_tables.contains_key(&table_id))
     }
@@ -1922,9 +1934,9 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         if self.read_view_for_conn(conn_id) == ReadView::Committed {
             return false;
         }
-        let active = self.tx_state.is_active();
-        (active && self.any_blob_unflushed())
-            || (!active
+        let in_tx = self.tx_state.is_in_tx();
+        (in_tx && self.any_blob_unflushed())
+            || (!in_tx
                 && !self.is_poisoned()
                 && self.config.lru_read_tracking == LruReadTrackingMode::EagerWriteOnRead
                 && self.capped_tables.contains_key(&table_id))
@@ -1934,7 +1946,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// `EagerWriteOnRead` can persist LRU promotions outside active transactions.
     #[inline]
     pub(crate) fn snapshot_read_needs_exclusive(&self, table_id: u16) -> bool {
-        !self.tx_state.is_active()
+        !self.tx_state.is_in_tx()
             && !self.is_poisoned()
             && self.config.lru_read_tracking == LruReadTrackingMode::EagerWriteOnRead
             && self.capped_tables.contains_key(&table_id)
@@ -1989,7 +2001,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             // transaction overlay/budget. A hit that is not written is still noted in RAM, so the
             // LRU order learns it lazily as for any coalesced read.
             let hits = cx.eager_hits.take();
-            let mut write_failed = self.is_poisoned() || self.tx_state.is_active();
+            let mut write_failed = self.is_poisoned() || self.tx_state.is_in_tx();
             for (table_id, pk) in hits {
                 if !write_failed {
                     if let Err(e) = self.eager_promote_lru_on_read(table_id, &pk) {
@@ -2052,6 +2064,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         check_synthetic_rowid: bool,
     ) -> io::Result<bool> {
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
         self.drain_corrupt_evictions()?;
         validate_pk_len(pk)?;
@@ -2332,7 +2345,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// the write's own commit would run first anyway (`commit_wal_and_memtable` drains too), so
     /// the write waits for the group's flush exactly as it did, only before its reads.
     pub(crate) fn drain_group_for_autocommit(&mut self) -> io::Result<()> {
-        if !self.tx_state.is_active() {
+        if !self.tx_state.is_in_tx() {
             self.drain_pending_durable()?;
         }
         Ok(())
@@ -2343,7 +2356,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     // =========================================================================
 
     pub(in crate::engine) fn maybe_auto_flush_and_compact(&mut self) {
-        if self.tx_state.is_active() || self.is_poisoned() {
+        if self.tx_state.is_in_tx() || self.is_poisoned() {
             return;
         }
         // The batch is committed; a failed flush is retried because `should_flush` stays true.
@@ -2381,14 +2394,14 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         allow_auto_flush: bool,
         scope: WriteScope,
     ) -> io::Result<u64> {
-        if count_as_data_write || self.tx_state.is_active() {
+        if count_as_data_write || self.tx_state.is_in_tx() {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         }
         self.check_not_poisoned()?;
         let lsn = self.next_lsn;
         let successor = self.lsn_after_batches(1)?;
 
-        if self.tx_state.is_active() {
+        if self.tx_state.is_in_tx() {
             let batch_bytes: usize = records.iter().map(WalRecord::est_tx_budget_bytes).sum();
             let max_transaction_bytes = self.config.max_transaction_bytes;
             let poisoned = self.is_poisoned();
@@ -2753,7 +2766,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         key: &[u8],
     ) -> Option<&'a crate::memtable::MemEntry> {
         if src.is_owner() {
-            if let Some(tx) = self.tx_state.active_tx() {
+            if let Some(tx) = self.tx_state.any_tx() {
                 if tx.overlay.may_contain_key(key) {
                     if let Some(e) = tx.overlay.map.get(key) {
                         return Some(e);

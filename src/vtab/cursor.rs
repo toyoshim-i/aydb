@@ -9,9 +9,9 @@ use crate::engine::{
 };
 use crate::pal::{OsFile, OsFs};
 use crate::vtab::ffi::{
-    SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_OK, SQLITE_TEXT,
-    SQLITE_TOOBIG, SqliteContextRef, SqliteValueRef, sqlite3_context, sqlite3_int64, sqlite3_value,
-    sqlite3_vtab, sqlite3_vtab_cursor,
+    SQLITE_CORRUPT, SQLITE_ERROR, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_OK, SQLITE_SCHEMA,
+    SQLITE_TEXT, SQLITE_TOOBIG, SqliteContextRef, SqliteValueRef, sqlite3_context, sqlite3_int64,
+    sqlite3_value, sqlite3_vtab, sqlite3_vtab_cursor,
 };
 use crate::vtab::lifecycle::STALE_VTAB_ERR;
 use crate::vtab::planner::{DecodedPlan, RangePlan};
@@ -711,6 +711,17 @@ fn execute_vtab_filter(
             let Some(&val) = args.first() else {
                 return SQLITE_ERROR;
             };
+            let marker_ok = match eng.secondary_index_marker(vtab.table_id) {
+                Ok(found) => found == vtab.secondary_index_marker,
+                Err(e) => return io_err_to_sqlite_rc(&e),
+            };
+            if !marker_ok {
+                vtab.secondary_ready.invalidate();
+                if let Err(e) = start_pk_full_scan(cursor, eng, vtab.table_id, keys_only, false) {
+                    return io_err_to_sqlite_rc(&e);
+                }
+                return SQLITE_OK;
+            }
             let sec_col_idx = vtab
                 .secondary_indexes
                 .iter()
@@ -762,6 +773,24 @@ fn execute_vtab_filter(
             }
         }
         DecodedPlan::SecondaryRange { index_id, range } => {
+            let marker_ok = match eng.secondary_index_marker(vtab.table_id) {
+                Ok(found) => found == vtab.secondary_index_marker,
+                Err(e) => return io_err_to_sqlite_rc(&e),
+            };
+            if !marker_ok {
+                vtab.secondary_ready.invalidate();
+                if range.reverse {
+                    // `orderByConsumed = 1` was promised for the secondary index order; ask
+                    // SQLite to re-prepare so it falls back to a full scan + sort.
+                    return SQLITE_SCHEMA;
+                }
+                if let Err(e) =
+                    start_pk_full_scan(cursor, eng, vtab.table_id, range.keys_only, false)
+                {
+                    return io_err_to_sqlite_rc(&e);
+                }
+                return SQLITE_OK;
+            }
             filter_secondary_range(cursor, vtab, eng, index_id, range, args)
         }
         DecodedPlan::PkRange(range) => filter_pk_range(cursor, vtab, eng, range, args),

@@ -479,7 +479,7 @@ fn explicit_table_id_cannot_alias_or_remap_a_persisted_table() {
     let mut engine = StorageEngine::open(fs, EngineConfig::default()).unwrap();
     let plan = engine.plan_vtab_registration("alpha", Some(5)).unwrap();
     let (id, token) = engine
-        .register_vtab_plan(plan, WriteDurability::BufferedFast, None)
+        .register_vtab_plan(plan, WriteDurability::BufferedFast, None, None)
         .unwrap();
     assert_eq!(id, 5);
     engine
@@ -1218,10 +1218,14 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             table_id,
             unique_index::UNIQUE_MARKER_INDEX_ID,
         );
+        let sec_marker = crate::index::encode_secondary_index_prefix(
+            table_id,
+            unique_index::SECONDARY_INDEX_MARKER_ID,
+        );
         Ok(self
             .test_live_keys(table_id, NS_SECONDARY_INDEX)?
             .into_iter()
-            .filter(|k| k.as_slice() != marker)
+            .filter(|k| k.as_slice() != marker && k.as_slice() != sec_marker)
             .collect())
     }
 }
@@ -1847,6 +1851,32 @@ fn export_formal_traces_tx_fsm_scenarios() {
         .unwrap();
     let step = engine.begin_commit_for_conn(conn1).unwrap();
     assert!(matches!(step, CommitStep::AwaitingSync(_)));
+    assert_eq!(
+        engine
+            .rollback_transaction_for_conn(conn2)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!engine.is_poisoned());
+    assert_eq!(
+        engine
+            .release_savepoint_for_conn(conn2, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        engine
+            .release_savepoint_for_conn(conn1, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Other
+    );
+    match engine.begin_commit_for_conn(conn1) {
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::Other),
+        Ok(_) => panic!("owner begin_commit during SyncInFlight must return InvalidPhase"),
+    }
     engine.rollback_transaction().unwrap();
     assert!(engine.is_poisoned());
     assert!(engine.begin_transaction_for_conn(conn2).is_err());

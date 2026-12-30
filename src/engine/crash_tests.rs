@@ -3864,7 +3864,12 @@ fn salvage_reads_a_blob_value_that_the_open_reclaims() {
     assert_eq!(salvaged[0].ops, vec![put_op("orders", b"big", &big)]);
     assert_eq!(salvaged[1].ops, vec![put_op("orders", b"e", b"ve")]);
     assert!(e.get_row(1, b"big").unwrap().is_none());
-    // Only the discarded batch referenced the segment: it is reclaimed as usual.
+    // Only the discarded batch referenced the segment: dropped from the active catalog right
+    // away, retained for one generation while the standby slot still points to it, then unlinked.
+    assert!(e.meta_mgr().state().std_blob_segments.is_empty());
+    assert!(has_blob(&fs), "{:?}", fs.list_files());
+    e.put_row(1, b"adv", b"1", &[], SYNC).unwrap();
+    e.flush_memtable().unwrap();
     assert!(!has_blob(&fs), "{:?}", fs.list_files());
 }
 
@@ -5105,4 +5110,206 @@ fn power_cut_after_drop_table_does_not_resurrect_sync_table_or_rows() {
             scenario(seed, Some(cut), keep, lose);
         }
     }
+}
+
+#[test]
+fn future_epoch_wal_sector_reports_metadata_regressed_and_jumps_epoch() {
+    let fs = Arc::new(CrashFs::new(DirMode::Unix, 77));
+    let mut cfg = EngineConfig::default();
+    cfg.sync_wal_size_bytes = 4 * 4096;
+    cfg.buf_wal_size_bytes = 4 * 4096;
+
+    let (base_sync_epoch, future_epoch);
+    {
+        let mut e = StorageEngine::open(Arc::clone(&fs), cfg.clone()).unwrap();
+        e.put_row(1, b"k1", b"v1", &[], SYNC).unwrap();
+        e.checkpoint().unwrap();
+        base_sync_epoch = e.meta_mgr().state().sync_wal_epoch;
+        future_epoch = base_sync_epoch + 5;
+        drop(e);
+    }
+
+    // Write a CRC-valid WAL sector stamped with `future_epoch` into `wal_sync.db` at sector 0.
+    {
+        let mut writer = crate::wal::WalStreamWriter::open(
+            &*fs,
+            crate::wal::WAL_SYNC_FILE_NAME,
+            4 * 4096,
+            future_epoch,
+            crate::wal::WalStreamMode::SyncSectorIsolated,
+        )
+        .unwrap();
+        let batch = crate::wal::WalBatch {
+            lsn: 500,
+            prev_lsn: 0,
+            durable_lsn: 500,
+            records: vec![crate::wal::WalRecord::PutInline {
+                key: crate::lru::encode_primary_row_key(1, b"zombie"),
+                value: b"bad".to_vec(),
+            }],
+        };
+        writer.append_batch(&batch).unwrap();
+    }
+
+    // Under `Fail`, open must report `MetadataRegressed` without mutating any file.
+    let mut fail_cfg = cfg.clone();
+    fail_cfg.wal_damage_policy = WalDamagePolicy::Fail;
+    let before = dir_state(&fs);
+    let err = match StorageEngine::open(Arc::clone(&fs), fail_cfg) {
+        Ok(_) => panic!("future epoch must fail under WalDamagePolicy::Fail"),
+        Err(e) => e,
+    };
+    let damage = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<WalDamage>())
+        .expect("WalDamage payload");
+    assert_eq!(damage.reason, WalDamageReason::MetadataRegressed);
+    assert!(dir_state(&fs) == before);
+
+    // Under `Truncate`, open must jump `sync_wal_epoch` strictly above `future_epoch` so the
+    // stale future-epoch sector is never replayed.
+    let mut trunc_cfg = cfg.clone();
+    trunc_cfg.wal_damage_policy = WalDamagePolicy::Truncate;
+    let mut e = StorageEngine::open(Arc::clone(&fs), trunc_cfg).unwrap();
+    assert!(
+        e.meta_mgr().state().sync_wal_epoch > future_epoch,
+        "expected sync_wal_epoch > {future_epoch}, got {}",
+        e.meta_mgr().state().sync_wal_epoch
+    );
+    assert_eq!(e.get_row(1, b"k1").unwrap(), Some(b"v1".to_vec()));
+    assert_eq!(e.get_row(1, b"zombie").unwrap(), None);
+}
+
+#[test]
+fn regressed_manifest_with_corrupt_wal_preserves_metadata_regressed_reason_and_max_future_epoch() {
+    let fs = Arc::new(CrashFs::new(DirMode::Unix, 91));
+    let mut cfg = EngineConfig::default();
+    cfg.sync_wal_size_bytes = 4 * 4096;
+    cfg.buf_wal_size_bytes = 4 * 4096;
+
+    // 1. Verify Truncate discovers a higher future epoch past an all-zero sector gap.
+    let (base_sync_epoch, high_future_epoch);
+    {
+        let mut e = StorageEngine::open(Arc::clone(&fs), cfg.clone()).unwrap();
+        e.put_row(1, b"k1", b"v1", &[], SYNC).unwrap();
+        e.checkpoint().unwrap();
+        base_sync_epoch = e.meta_mgr().state().sync_wal_epoch;
+        high_future_epoch = base_sync_epoch + 13;
+        drop(e);
+    }
+    {
+        // Write 3 sectors with epoch = base + 5, then zero sector 1 and stamp sector 2 with base + 13.
+        let mut writer = crate::wal::WalStreamWriter::open(
+            &*fs,
+            crate::wal::WAL_SYNC_FILE_NAME,
+            4 * 4096,
+            base_sync_epoch + 5,
+            crate::wal::WalStreamMode::SyncSectorIsolated,
+        )
+        .unwrap();
+        for lsn in 500..503u64 {
+            let batch = crate::wal::WalBatch {
+                lsn,
+                prev_lsn: 0,
+                durable_lsn: lsn,
+                records: vec![crate::wal::WalRecord::PutInline {
+                    key: crate::lru::encode_primary_row_key(1, b"zombie"),
+                    value: b"bad".to_vec(),
+                }],
+            };
+            writer.append_batch(&batch).unwrap();
+        }
+        let wal_file = writer.file();
+        wal_file
+            .write_all_at(
+                &[0u8; crate::wal::WAL_SECTOR_SIZE],
+                crate::wal::WAL_SECTOR_SIZE as u64,
+            )
+            .unwrap();
+        let mut sec2 = [0u8; crate::wal::WAL_SECTOR_SIZE];
+        wal_file
+            .read_exact_at(&mut sec2, 2 * crate::wal::WAL_SECTOR_SIZE as u64)
+            .unwrap();
+        sec2[4..12].copy_from_slice(&high_future_epoch.to_le_bytes());
+        let crc = crate::util::crc32c::crc32c(&sec2[4..]);
+        sec2[0..4].copy_from_slice(&crc.to_le_bytes());
+        wal_file
+            .write_all_at(&sec2, 2 * crate::wal::WAL_SECTOR_SIZE as u64)
+            .unwrap();
+        wal_file.sync_durable().unwrap();
+    }
+    {
+        let mut trunc_cfg = cfg.clone();
+        trunc_cfg.wal_damage_policy = WalDamagePolicy::Truncate;
+        let e = StorageEngine::open(Arc::clone(&fs), trunc_cfg).unwrap();
+        assert!(
+            e.meta_mgr().state().sync_wal_epoch > high_future_epoch,
+            "expected sync_wal_epoch > {high_future_epoch}, got {}",
+            e.meta_mgr().state().sync_wal_epoch
+        );
+    }
+
+    // 2. Verify manifest regression combined with WAL corruption reports `MetadataRegressed`.
+    let fs2 = Arc::new(CrashFs::new(DirMode::Unix, 92));
+    let bad_mf_name;
+    {
+        let mut mgr = crate::meta::BootMetaManager::open_or_recover(Arc::clone(&fs2)).unwrap();
+        mgr.commit_update(|s| {
+            s.sync_wal_epoch = 2;
+            s.buf_wal_epoch = 2;
+        })
+        .unwrap();
+        mgr.commit_update(|s| {
+            for _ in 0..200 {
+                let seq_id = s.allocate_seq_id();
+                s.idx_segments.push(crate::meta::IdxSegmentMeta {
+                    seq_id,
+                    file_len: 4096,
+                    level: 1,
+                    record_count: 1,
+                });
+            }
+            s.sync_wal_epoch = 9;
+            s.buf_wal_epoch = 9;
+        })
+        .unwrap();
+        bad_mf_name =
+            crate::meta::format_manifest_file_name(mgr.state().active_manifest_seq_id.unwrap());
+    }
+    // Write a corrupt sector into `wal_sync.db` and corrupt the primary external manifest.
+    {
+        let wf = fs2
+            .open_file(
+                crate::wal::WAL_SYNC_FILE_NAME,
+                true,
+                true,
+                crate::pal::OpenHint::ImmutableRandom,
+            )
+            .unwrap();
+        let mut garbage = vec![0u8; 4 * 4096];
+        garbage[0..16].copy_from_slice(&[0xDE; 16]);
+        wf.write_all_at(&garbage, 0).unwrap();
+        wf.sync_durable().unwrap();
+        let mf = fs2
+            .open_file(
+                &bad_mf_name,
+                false,
+                true,
+                crate::pal::OpenHint::ImmutableRandom,
+            )
+            .unwrap();
+        mf.write_all_at(b"corrupt manifest", 0).unwrap();
+        mf.sync_durable().unwrap();
+    }
+    let mut fail_cfg = cfg;
+    fail_cfg.wal_damage_policy = WalDamagePolicy::Fail;
+    let err = match StorageEngine::open(Arc::clone(&fs2), fail_cfg) {
+        Ok(_) => panic!("manifest regression + corrupt WAL must fail under WalDamagePolicy::Fail"),
+        Err(e) => e,
+    };
+    let damage = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<WalDamage>())
+        .expect("WalDamage payload");
+    assert_eq!(damage.reason, WalDamageReason::MetadataRegressed);
 }

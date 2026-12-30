@@ -644,7 +644,7 @@ fn drop_table_inside_rolled_back_tx_preserves_lru_writer_policies_and_holders() 
 
     let plan = engine.plan_vtab_registration("t", None).unwrap();
     let (tid, token) = engine
-        .register_vtab_plan(plan, WriteDurability::BufferedFast, None)
+        .register_vtab_plan(plan, WriteDurability::BufferedFast, None, None)
         .unwrap();
     engine.register_capped_table(tid, 1 << 20).unwrap();
     engine.set_table_corrupt_policy(tid, CorruptPolicy::Error);

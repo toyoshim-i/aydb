@@ -161,8 +161,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// only deleted if its record still has the observed bytes or blob pointer (it may have been
     /// overwritten or deleted since). Deletes use `BufferedFast` durability.
     pub(crate) fn drain_corrupt_evictions(&mut self) -> io::Result<()> {
-        if self.tx_state.is_active() || self.is_poisoned() || !self.has_pending_corrupt_evictions()
-        {
+        if self.tx_state.is_in_tx() || self.is_poisoned() || !self.has_pending_corrupt_evictions() {
             return Ok(());
         }
         self.drain_pending_durable()?;
@@ -479,7 +478,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         seg_id: u64,
         prev_len: u64,
     ) {
-        if !self.tx_state.is_active()
+        if !self.tx_state.is_in_tx()
             && !self
                 .in_flight_autocommit_blob_starts
                 .iter()
@@ -507,7 +506,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         prev_len: u64,
         new_len: u64,
     ) {
-        if !self.tx_state.is_active() {
+        if !self.tx_state.is_in_tx() {
             self.note_in_flight_autocommit_blob(kind, tid_key, seg_id, prev_len);
         }
         let delta = new_len.saturating_sub(prev_len);
@@ -529,6 +528,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         value: &[u8],
     ) -> io::Result<BlobPtr> {
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         let needed = 16u64
             .saturating_add(key.len() as u64)
             .saturating_add(value.len() as u64);
@@ -696,7 +696,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// Clears autocommit blob undo tracking when no transaction is active and records every
     /// pointer in `ptrs` as dead bytes so compaction or eviction can reclaim them later.
     pub(super) fn abort_uncommitted_blobs(&mut self, ptrs: &[BlobPtr]) {
-        if !self.tx_state.is_active() {
+        if !self.tx_state.is_in_tx() {
             self.in_flight_autocommit_blob_starts.clear();
         }
         for p in ptrs {

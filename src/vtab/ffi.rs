@@ -37,6 +37,7 @@ pub const SQLITE_READONLY: c_int = 8;
 pub const SQLITE_IOERR: c_int = 10;
 pub const SQLITE_CORRUPT: c_int = 11;
 pub const SQLITE_FULL: c_int = 13;
+pub const SQLITE_SCHEMA: c_int = 17;
 pub const SQLITE_TOOBIG: c_int = 18;
 pub const SQLITE_CONSTRAINT: c_int = 19;
 pub const SQLITE_MISMATCH: c_int = 20;
@@ -388,6 +389,11 @@ pub(super) unsafe fn vtab_equality_needs_sqlite(
     info: *mut sqlite3_index_info,
     constraint: c_int,
 ) -> bool {
+    // SQLite's internal `HiddenIndexInfo::mIn` mask is 32 bits wide, so `sqlite3_vtab_in`
+    // returns 0 for constraint indices >= 32 even when the constraint is an `IN (...)` list.
+    if !(0..32).contains(&constraint) {
+        return true;
+    }
     #[cfg(not(windows))]
     unsafe {
         sqlite3_vtab_in(info, constraint, -1) != 0

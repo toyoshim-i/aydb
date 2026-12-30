@@ -66,7 +66,7 @@ fn migrate_unique_index_before_begin(vtab: &AydbVTab) {
         chunk_rows: unique_migration::CHUNK_ROWS,
         budget_rows: unique_migration::ROWS_PER_BEGIN,
     };
-    match unique_migration::migrate(&vtab.engine, &params, &mut cursor) {
+    match unique_migration::migrate_with_cursor(&vtab.engine, &params, &mut cursor) {
         unique_migration::Outcome::Complete(marker_gen) => {
             vtab.unique_ready.latch_if_committed(marker_gen, true);
         }
@@ -86,7 +86,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_begin_tx(p_vtab: *mut sqlite3
             return SQLITE_ERROR;
         };
         let conn_id = vtab.conn_id();
-        vtab.pending_ddl.disarm_tx_commit();
+        vtab.pending_ddl.disarm_tx_commit_for_engine(&vtab.engine);
         {
             let eng = match vtab.engine.read() {
                 Ok(g) => g,
@@ -330,7 +330,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_commit_tx(p_vtab: *mut sqlite
             return SQLITE_ERROR;
         };
         let conn_id = vtab.conn_id();
-        vtab.pending_ddl.clear_explicit_tx();
+        vtab.pending_ddl.clear_explicit_tx_for_engine(&vtab.engine);
         // SQLite invokes `xCommit` once per virtual table in `aVTrans`. Normal transactions
         // already appended, flushed, and published in `xSync` or `ddl_commit_hook`, so
         // `conn_has_open_transaction` is false here; keep prepare+commit as a fallback only if an
@@ -372,7 +372,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_rollback_tx(p_vtab: *mut sqli
             return SQLITE_ERROR;
         };
         let conn_id = vtab.conn_id();
-        vtab.pending_ddl.disarm_tx_commit();
+        vtab.pending_ddl.disarm_tx_commit_for_engine(&vtab.engine);
         let restored_name = {
             let mut eng = match vtab.engine.write() {
                 Ok(g) => g,
@@ -383,10 +383,10 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_rollback_tx(p_vtab: *mut sqli
                     return io_err_to_sqlite_rc(&e);
                 }
             }
-            vtab.pending_ddl.sync_tx_renamed_handles(&eng);
+            vtab.pending_ddl.sync_tx_renamed_handles(&vtab.engine, &eng);
             eng.active_vtab_name(vtab.table_id)
         };
-        vtab.pending_ddl.clear_explicit_tx();
+        vtab.pending_ddl.clear_explicit_tx_for_engine(&vtab.engine);
         if let Some(actual) = restored_name {
             if let Ok(mut name) = vtab.table_name.lock() {
                 *name = actual;
@@ -406,7 +406,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_savepoint(
             return SQLITE_ERROR;
         };
         let conn_id = vtab.conn_id();
-        vtab.pending_ddl.disarm_tx_commit();
+        vtab.pending_ddl.disarm_tx_commit_for_engine(&vtab.engine);
         let mut eng = match vtab.engine.write() {
             Ok(g) => g,
             Err(_) => return SQLITE_ERROR,
@@ -428,7 +428,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_release(
             return SQLITE_ERROR;
         };
         let conn_id = vtab.conn_id();
-        vtab.pending_ddl.disarm_tx_commit();
+        vtab.pending_ddl.disarm_tx_commit_for_engine(&vtab.engine);
         let mut eng = match vtab.engine.write() {
             Ok(g) => g,
             Err(_) => return SQLITE_ERROR,
@@ -453,7 +453,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_rollback_to(
             return SQLITE_ERROR;
         };
         let conn_id = vtab.conn_id();
-        vtab.pending_ddl.disarm_tx_commit();
+        vtab.pending_ddl.disarm_tx_commit_for_engine(&vtab.engine);
         if let Err(e) = vtab.check_schema_renames() {
             vtab.set_err(&e.to_string());
             return io_err_to_sqlite_rc(&e);
@@ -465,7 +465,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_rollback_to(
         if let Err(e) = eng.rollback_to_savepoint_for_conn(conn_id, i_savepoint) {
             return io_err_to_sqlite_rc(&e);
         }
-        vtab.pending_ddl.sync_tx_renamed_handles(&eng);
+        vtab.pending_ddl.sync_tx_renamed_handles(&vtab.engine, &eng);
         if let Some(actual) = eng.active_vtab_name(vtab.table_id) {
             if let Ok(mut name) = vtab.table_name.lock() {
                 *name = actual;

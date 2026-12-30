@@ -212,23 +212,36 @@ pub fn parse_sqlite_numeric_str(s: &str) -> Option<Result<i64, f64>> {
 
 /// Applies the host SQLite's numeric affinity rule for embedded NULs.
 pub(super) fn sqlite_text_numeric(bytes: &[u8]) -> Option<Result<i64, f64>> {
-    static NUL_TERMINATES_NUMBER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // 0 = unprobed, 1 = false, 2 = true. Use an atomic instead of OnceLock so a transient
+    // `open_in_memory()` failure does not permanently latch `false`.
+    static NUL_TERMINATES_NUMBER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let mut number = bytes;
     if let Some(nul) = bytes.iter().position(|&b| b == 0) {
-        if *NUL_TERMINATES_NUMBER.get_or_init(|| {
-            // Probe native NUMERIC storage once. CAST accepts a numeric prefix
-            // even in releases that preserve this value as TEXT on insertion.
-            let probe = || -> io::Result<bool> {
-                use crate::vtab::{SqlValue, SqliteConnection};
-                let conn = SqliteConnection::open_in_memory()?;
-                conn.execute_batch(
-                    "CREATE TABLE probe(v NUMERIC); INSERT INTO probe VALUES(char(49,0,120));",
-                )?;
-                Ok(conn.query_all("SELECT typeof(v) FROM probe", &[])?
-                    == [vec![SqlValue::Text("integer".into())]])
-            };
-            probe().unwrap_or(false)
-        }) {
+        let state = match NUL_TERMINATES_NUMBER.load(std::sync::atomic::Ordering::Acquire) {
+            0 => {
+                // Probe native NUMERIC storage once. CAST accepts a numeric prefix
+                // even in releases that preserve this value as TEXT on insertion.
+                let probe = || -> io::Result<bool> {
+                    use crate::vtab::{SqlValue, SqliteConnection};
+                    let conn = SqliteConnection::open_in_memory()?;
+                    conn.execute_batch(
+                        "CREATE TABLE probe(v NUMERIC); INSERT INTO probe VALUES(char(49,0,120));",
+                    )?;
+                    Ok(conn.query_all("SELECT typeof(v) FROM probe", &[])?
+                        == [vec![SqlValue::Text("integer".into())]])
+                };
+                match probe() {
+                    Ok(val) => {
+                        let enc = if val { 2 } else { 1 };
+                        NUL_TERMINATES_NUMBER.store(enc, std::sync::atomic::Ordering::Release);
+                        enc
+                    }
+                    Err(_) => 1,
+                }
+            }
+            v => v,
+        };
+        if state == 2 {
             number = &bytes[..nul];
         }
     }
@@ -1148,6 +1161,19 @@ pub fn extract_column_key_bytes_with_collation(
     })
 }
 
+/// Extracts the memcomparable key bytes for a declared secondary index (`indexes='...'`) on
+/// `col_idx`, using canonical numeric encoding for `REAL` values to match `dml` writes.
+pub(in crate::vtab) fn extract_secondary_index_key_bytes(
+    row_bytes: &[u8],
+    col_idx: usize,
+    collation: ColCollation,
+) -> io::Result<Vec<u8>> {
+    match stored_column(row_bytes, col_idx)? {
+        StoredColumn::Float(v) => Ok(encode_canonical_numeric_key_from_f64(v)),
+        _ => extract_column_key_bytes_with_collation(row_bytes, col_idx, collation),
+    }
+}
+
 /// Projects a single column `col_idx` from a packed row byte slice in $O(1)$ time without
 /// decoding any other columns in the row!
 pub fn decode_column_at(row_bytes: &[u8], col_idx: usize) -> io::Result<SqlValue> {
@@ -1705,6 +1731,8 @@ mod kani_proofs {
         let col_idx: usize = kani::any();
         kani::assume(col_idx <= 3);
 
+        // Skip Float (tag 2) because `encode_f64_unified_key` calls `f64::floor()`, which is not
+        // modeled tractably in CBMC under this unwind bound; Integer/Text/Blob/Null are checked.
         if row.len() >= 4 + (col_idx + 1) * 5 && row[4 + col_idx * 5] == 2 {
             return;
         }

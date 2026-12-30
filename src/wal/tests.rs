@@ -1211,3 +1211,69 @@ fn wal_bounds_reject_above_i64_max_and_preview_saturates_without_overflow() {
     batch.try_encode_into(&mut checked).unwrap();
     assert_eq!(checked, batch.encode());
 }
+
+#[test]
+fn dangling_fragment_followed_by_full_is_corrupt_in_prefix() {
+    let mut sec = [0u8; WAL_SECTOR_SIZE];
+    let mut pos = WAL_SECTOR_HEADER_SIZE;
+    // Dangling First fragment (no matching Last).
+    sec[pos] = FragmentType::First as u8;
+    sec[pos + 1..pos + 3].copy_from_slice(&4u16.to_le_bytes());
+    sec[pos + 3..pos + 7].copy_from_slice(b"abcd");
+    pos += FRAGMENT_HEADER_SIZE + 4;
+    // Followed directly by a Full batch fragment.
+    let full = put_batch(1, b"k", 4).encode();
+    sec[pos] = FragmentType::Full as u8;
+    sec[pos + 1..pos + 3].copy_from_slice(&(full.len() as u16).to_le_bytes());
+    sec[pos + 3..pos + 3 + full.len()].copy_from_slice(&full);
+    pos += FRAGMENT_HEADER_SIZE + full.len();
+
+    let valid_bytes = (pos - WAL_SECTOR_HEADER_SIZE) as u16;
+    sec[4..12].copy_from_slice(&1u64.to_le_bytes());
+    sec[12..14].copy_from_slice(&valid_bytes.to_le_bytes());
+    sec[14..16].copy_from_slice(&WAL_FORMAT_VERSION.to_le_bytes());
+    let crc = crate::wal::crc32c(&sec[4..WAL_SECTOR_SIZE]);
+    sec[0..4].copy_from_slice(&crc.to_le_bytes());
+
+    let mut partial = None;
+    let mut out = Vec::new();
+    assert!(matches!(
+        scan_sector(&sec, 1, false, true, &mut partial, &mut out),
+        SectorScan::Corrupt
+    ));
+    assert!(partial.is_none());
+}
+
+#[test]
+fn partial_sector_corruption_advances_next_sector_idx() {
+    let tmp = TempTestDir::new("wal_partial_sec_cursor");
+    let fs = OsFs::open(&tmp.path, true).unwrap();
+    let file = fs
+        .open_file(WAL_SYNC_FILE_NAME, true, true, OpenHint::MutableSyncLog)
+        .unwrap();
+
+    // Sector 0: valid Full batch followed by a corrupt fragment type byte.
+    let mut sec = [0u8; WAL_SECTOR_SIZE];
+    let mut pos = WAL_SECTOR_HEADER_SIZE;
+    let full = put_batch(1, b"k1", 4).encode();
+    sec[pos] = FragmentType::Full as u8;
+    sec[pos + 1..pos + 3].copy_from_slice(&(full.len() as u16).to_le_bytes());
+    sec[pos + 3..pos + 3 + full.len()].copy_from_slice(&full);
+    pos += FRAGMENT_HEADER_SIZE + full.len();
+    sec[pos] = 99; // invalid fragment type
+    pos += FRAGMENT_HEADER_SIZE;
+
+    let valid_bytes = (pos - WAL_SECTOR_HEADER_SIZE) as u16;
+    sec[4..12].copy_from_slice(&1u64.to_le_bytes());
+    sec[12..14].copy_from_slice(&valid_bytes.to_le_bytes());
+    sec[14..16].copy_from_slice(&WAL_FORMAT_VERSION.to_le_bytes());
+    let crc = crate::wal::crc32c(&sec[4..WAL_SECTOR_SIZE]);
+    sec[0..4].copy_from_slice(&crc.to_le_bytes());
+    file.write_all_at(&sec, 0).unwrap();
+
+    let rec = recover_single_wal_stream(&*file, 1).unwrap();
+    assert_eq!(rec.batches.len(), 1);
+    assert_eq!(rec.batches[0].lsn, 1);
+    assert_eq!(rec.next_sector_idx, 1);
+    assert_eq!(rec.corrupt_sectors, 1);
+}

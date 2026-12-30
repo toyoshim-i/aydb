@@ -122,7 +122,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// until `commit_transaction` so provisional state is never published to SSTables.
     pub fn flush_memtable(&mut self) -> io::Result<()> {
         self.check_not_poisoned()?;
-        if let Some(tx) = self.tx_state.active_tx_mut() {
+        if let Some(tx) = self.tx_state.deferrable_tx_mut() {
             tx.deferred_flush = true;
             return Ok(());
         }
@@ -138,7 +138,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// [`Self::flush_memtable`]). Callers guarantee no transaction is active and no batch holds an
     /// unappended LSN, because compaction may relocate blobs and so write to the WAL.
     fn run_auto_compaction(&mut self) -> io::Result<()> {
-        if !self.tx_state.is_active() && self.compaction_pending() {
+        if !self.tx_state.is_in_tx() && self.compaction_pending() {
             // Background mode only marks compaction as pending (observable through
             // `compaction_pending()`); the merge runs outside the engine. The inline fallback
             // bounds segment growth (and read amplification) if the worker falls behind.
@@ -152,7 +152,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             } else if let Some(hook) = &self.compaction_hook {
                 hook();
             }
-        } else if !self.tx_state.is_active() {
+        } else if !self.tx_state.is_in_tx() {
             self.maybe_notify_blob_maintenance_hook();
         }
         Ok(())
@@ -177,7 +177,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// is recorded as maintenance failure and never fails the write that triggered it.
     pub(super) fn run_due_auto_compaction(&mut self) {
         if !self.auto_compaction_due
-            || self.tx_state.is_active()
+            || self.tx_state.is_in_tx()
             || !self.pending_group.is_empty()
             || self.is_poisoned()
         {
@@ -202,7 +202,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// call this; a drop without `checkpoint` is treated as a crash by the next `open`.
     pub fn checkpoint(&mut self) -> io::Result<()> {
         self.check_not_poisoned()?;
-        if self.tx_state.is_active() {
+        if self.tx_state.is_in_tx() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "checkpoint is not allowed while a transaction is active",
@@ -236,9 +236,34 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         })
     }
 
-    pub(super) fn flush_memtable_no_auto_compact(&mut self) -> io::Result<()> {
+    pub(super) fn flush_memtable_with_epoch_floors(
+        &mut self,
+        sync_epoch_floor: u64,
+        buf_epoch_floor: u64,
+    ) -> io::Result<()> {
         self.check_not_poisoned()?;
-        if let Some(tx) = self.tx_state.active_tx_mut() {
+        if let Some(tx) = self.tx_state.deferrable_tx_mut() {
+            tx.deferred_flush = true;
+            return Ok(());
+        }
+        self.drain_pending_durable()?;
+        self.drain_corrupt_evictions()?;
+        self.flush_memtable_no_auto_compact_with_floors(sync_epoch_floor, buf_epoch_floor)?;
+        self.auto_compaction_due = false;
+        self.run_auto_compaction()
+    }
+
+    pub(super) fn flush_memtable_no_auto_compact(&mut self) -> io::Result<()> {
+        self.flush_memtable_no_auto_compact_with_floors(0, 0)
+    }
+
+    fn flush_memtable_no_auto_compact_with_floors(
+        &mut self,
+        sync_epoch_floor: u64,
+        buf_epoch_floor: u64,
+    ) -> io::Result<()> {
+        self.check_not_poisoned()?;
+        if let Some(tx) = self.tx_state.deferrable_tx_mut() {
             tx.deferred_flush = true;
             return Ok(());
         }
@@ -282,7 +307,12 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             record_count: new_reader.record_count(),
         };
 
-        if let Err(e) = self.commit_wal_rotation_checkpoint(Some(idx_meta), true) {
+        if let Err(e) = self.commit_wal_rotation_checkpoint_with_floors(
+            Some(idx_meta),
+            true,
+            sync_epoch_floor,
+            buf_epoch_floor,
+        ) {
             drop(new_reader);
             if !self.meta_mgr().is_poisoned() {
                 let _ = self.fs.remove_file(&format_idx_file_name(new_seq_id));
@@ -296,13 +326,29 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         Ok(())
     }
 
-    fn commit_wal_rotation_checkpoint(
+    fn commit_wal_rotation_checkpoint_with_floors(
         &mut self,
         idx_meta: Option<IdxSegmentMeta>,
         persist_quotas: bool,
+        sync_epoch_floor: u64,
+        buf_epoch_floor: u64,
     ) -> io::Result<()> {
-        let new_sync_epoch = self.sync_wal().active_epoch() + 1;
-        let new_buf_epoch = self.buf_wal().active_epoch() + 1;
+        let new_sync_epoch = self
+            .sync_wal()
+            .active_epoch()
+            .max(sync_epoch_floor)
+            .checked_add(1)
+            .filter(|&e| e < u64::MAX)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "sync WAL epoch overflow"))?;
+        let new_buf_epoch = self
+            .buf_wal()
+            .active_epoch()
+            .max(buf_epoch_floor)
+            .checked_add(1)
+            .filter(|&e| e < u64::MAX)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "buffered WAL epoch overflow")
+            })?;
         let new_checkpoint_lsn = self.next_lsn.saturating_sub(1);
 
         let settled = self.prepare_settled_blob_checkpoint();
@@ -350,7 +396,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         if self.unlink_after_wal_rotation.is_empty()
             || !self.memtable.is_empty()
             || !self.pending_group.is_empty()
-            || self.tx_state.is_active()
+            || self.tx_state.is_in_tx()
             || self.tx_state.pending_record_count() > 0
         {
             return Ok(());
@@ -369,17 +415,24 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     }
 
     pub(super) fn rotate_wal_epochs_only(&mut self) -> io::Result<()> {
-        self.rotate_wal_epochs_only_with_quotas(false)
+        self.rotate_wal_epochs_only_with_floors(false, 0, 0)
     }
 
-    pub(super) fn rotate_wal_epochs_only_with_quotas(
+    pub(super) fn rotate_wal_epochs_only_with_floors(
         &mut self,
         persist_quotas: bool,
+        sync_epoch_floor: u64,
+        buf_epoch_floor: u64,
     ) -> io::Result<()> {
         self.check_not_poisoned()?;
         self.healthy()?.flush_buf_wal_to_os()?;
         self.sync_active_blob_writers()?;
-        self.commit_wal_rotation_checkpoint(None, persist_quotas)
+        self.commit_wal_rotation_checkpoint_with_floors(
+            None,
+            persist_quotas,
+            sync_epoch_floor,
+            buf_epoch_floor,
+        )
     }
 
     fn fragmented_std_seqs<'a>(
@@ -443,7 +496,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         dead_ratio_threshold: f64,
     ) -> io::Result<Option<StdBlobRelocationSession>> {
         self.check_not_poisoned()?;
-        if self.tx_state.is_active() || self.is_relocating_std_blobs() {
+        if self.tx_state.is_in_tx() || self.is_relocating_std_blobs() {
             return Ok(None);
         }
         self.drain_pending_durable()?;
@@ -480,7 +533,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 relocated: session.relocated,
             });
         }
-        if self.tx_state.is_active() || self.is_relocating_std_blobs() {
+        if self.tx_state.is_in_tx() || self.is_relocating_std_blobs() {
             return Ok(StdBlobRelocStep::Deferred);
         }
         let mut guard = super::RelocatingBlobsGuard::enter(self);
@@ -493,7 +546,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         if relocated == 0 {
             return Ok(());
         }
-        if let Some(tx) = self.tx_state.active_tx_mut() {
+        if let Some(tx) = self.tx_state.deferrable_tx_mut() {
             tx.deferred_flush = true;
             return Ok(());
         }
@@ -565,7 +618,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 relocated: session.relocated,
             });
         }
-        if self.tx_state.is_active() {
+        if self.tx_state.is_in_tx() {
             return Ok(StdBlobRelocStep::Deferred);
         }
         self.drain_pending_durable()?;
@@ -717,7 +770,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     /// until `commit_transaction`.
     pub fn compact(&mut self) -> io::Result<()> {
         self.check_not_poisoned()?;
-        if let Some(tx) = self.tx_state.active_tx_mut() {
+        if let Some(tx) = self.tx_state.deferrable_tx_mut() {
             tx.deferred_compact = true;
             return Ok(());
         }
@@ -749,7 +802,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
     ///   segments `0..start_idx`) and skips whole-database blob relocation.
     pub fn compact_auto_tiered(&mut self) -> io::Result<()> {
         self.check_not_poisoned()?;
-        if let Some(tx) = self.tx_state.active_tx_mut() {
+        if let Some(tx) = self.tx_state.deferrable_tx_mut() {
             tx.deferred_compact = true;
             return Ok(());
         }
@@ -931,7 +984,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         // Commits still waiting in `pending_group` are logged but maybe not durable, and their
         // overlay is not in the memtable, so they count as well.
         let persist_blob_state =
-            !self.tx_state.is_active() && self.memtable.is_empty() && self.pending_group.is_empty();
+            !self.tx_state.is_in_tx() && self.memtable.is_empty() && self.pending_group.is_empty();
         let (dead_std_seqs, dead_lru_keys, dead_blob_files, blob_quota) = if persist_blob_state {
             // The catalog records each segment's length. Bytes beyond the durable length (for
             // example from a rolled-back transaction) would otherwise be cataloged as present and

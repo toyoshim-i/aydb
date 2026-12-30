@@ -390,7 +390,10 @@ private def decodeCut (j : Json) : Except String (Option Cut) :=
 private def decodeStopFlags (j : Json) : Except String StopFlags := do
   let uf ← reqBool j "unsupported_format"
   let cs ← reqBool j "corrupt_sector"
-  return { unsupportedFormat := uf, corruptSector := cs }
+  let re := match reqBool j "regressed_epoch" with
+    | .ok b => b
+    | .error _ => false
+  return { unsupportedFormat := uf, corruptSector := cs, regressedEpoch := re }
 
 private def decodeDamageReason (j : Json) : Except String WalDamageReason := do
   match ← asStr j with
@@ -399,6 +402,7 @@ private def decodeDamageReason (j : Json) : Except String WalDamageReason := do
   | "CorruptSector" => .ok .corruptSector
   | "AcknowledgedTailLost" => .ok .acknowledgedTailLost
   | "UnsupportedFormat" => .ok .unsupportedFormat
+  | "MetadataRegressed" => .ok .metadataRegressed
   | other => .error s!"unknown WalDamageReason `{other}`"
 
 private def decodeJudgeResult (j : Json) : Except String (Option (WalDamageReason × Nat)) :=

@@ -479,6 +479,7 @@ structure Cut where
 structure StopFlags where
   unsupportedFormat : Bool
   corruptSector : Bool
+  regressedEpoch : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 inductive WalDamageReason where
@@ -487,6 +488,7 @@ inductive WalDamageReason where
   | corruptSector
   | acknowledgedTailLost
   | unsupportedFormat
+  | metadataRegressed
   deriving DecidableEq, Repr, Inhabited
 
 inductive Framing where
@@ -619,7 +621,10 @@ theorem inv_wal_1_complete_transactions_drops_unclosed_multi_chunk
 def judge (cut : Option Cut) (floor lastGood : Nat) (flags : StopFlags) :
     Option (WalDamageReason × Nat) :=
   if floor ≤ lastGood then
-    none
+    if flags.regressedEpoch then
+      some (.metadataRegressed, lastGood + 1)
+    else
+      none
   else
     let (lost, base) :=
       match cut with
@@ -637,51 +642,70 @@ def judge (cut : Option Cut) (floor lastGood : Nat) (flags : StopFlags) :
             (floor, WalDamageReason.acknowledgedTailLost)
       | none => (floor, WalDamageReason.acknowledgedTailLost)
     let reason :=
-      match base with
-      | .unverifiableBlob => base
-      | _ =>
-          if flags.unsupportedFormat then WalDamageReason.unsupportedFormat
-          else if flags.corruptSector then WalDamageReason.corruptSector
-          else base
+      if flags.regressedEpoch then WalDamageReason.metadataRegressed
+      else
+        match base with
+        | .unverifiableBlob => base
+        | _ =>
+            if flags.unsupportedFormat then WalDamageReason.unsupportedFormat
+            else if flags.corruptSector then WalDamageReason.corruptSector
+            else base
     some (reason, lost)
 
 theorem inv_wal_2_judge_iff_floor_gt_last_good (cut : Option Cut) (floor lastGood : Nat)
     (flags : StopFlags) :
-    (judge cut floor lastGood flags).isSome = true ↔ floor > lastGood := by
+    (judge cut floor lastGood flags).isSome = true ↔
+      (floor > lastGood ∨ flags.regressedEpoch = true) := by
   simp only [judge]
   by_cases h : floor ≤ lastGood
-  · simp [h]
+  · by_cases hr : flags.regressedEpoch
+    · simp [h, hr]
+    · have hngt : ¬ floor > lastGood := Nat.not_lt_of_ge h
+      simp [h, hr, hngt]
   · have hgt : floor > lastGood := Nat.lt_of_not_ge h
     simp [h, hgt]
 
+theorem inv_wal_2_judge_regressed_epoch_always_damaged (cut : Option Cut) (floor lastGood : Nat)
+    (flags : StopFlags) (hReg : flags.regressedEpoch = true) :
+    ∃ lost, judge cut floor lastGood flags = some (.metadataRegressed, lost) := by
+  simp only [judge, hReg, ↓reduceIte]
+  by_cases h : floor ≤ lastGood
+  · exact ⟨lastGood + 1, by simp [h]⟩
+  · cases cut with
+    | none => exact ⟨floor, by simp [h]⟩
+    | some c =>
+        by_cases hcl : c.lsn ≤ floor
+        · exact ⟨c.lsn, by simp [h, hcl]⟩
+        · exact ⟨floor, by by_cases hk : c.kind = .link <;> simp [h, hcl, hk]⟩
+
 theorem inv_wal_2_judge_first_lost_eq_min (c : Cut) (floor lastGood : Nat)
     (flags : StopFlags) (reason : WalDamageReason) (lost : Nat)
+    (hDamaged : floor > lastGood)
     (h : judge (some c) floor lastGood flags = some (reason, lost)) :
     lost = Nat.min c.lsn floor := by
-  simp only [judge] at h
-  by_cases hle : floor ≤ lastGood
-  · simp [hle] at h
-  · simp only [hle, ↓reduceIte] at h
-    by_cases hcl : c.lsn ≤ floor
-    · simp only [hcl, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+  have hle : ¬ floor ≤ lastGood := Nat.not_le_of_gt hDamaged
+  simp only [judge, hle, ↓reduceIte] at h
+  by_cases hcl : c.lsn ≤ floor
+  · simp only [hcl, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨_, rfl⟩
+    exact (Nat.min_eq_left hcl).symm
+  · have hfc : floor ≤ c.lsn := Nat.le_of_not_ge hcl
+    simp only [hcl, ↓reduceIte] at h
+    by_cases hkind : c.kind == CutKind.link
+    · simp only [hkind, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
       rcases h with ⟨_, rfl⟩
-      exact (Nat.min_eq_left hcl).symm
-    · have hfc : floor ≤ c.lsn := Nat.le_of_not_ge hcl
-      simp only [hcl, ↓reduceIte] at h
-      by_cases hkind : c.kind == CutKind.link
-      · simp only [hkind, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
-        rcases h with ⟨_, rfl⟩
-        exact (Nat.min_eq_right hfc).symm
-      · simp only [hkind, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
-        rcases h with ⟨_, rfl⟩
-        exact (Nat.min_eq_right hfc).symm
+      exact (Nat.min_eq_right hfc).symm
+    · simp only [hkind, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨_, rfl⟩
+      exact (Nat.min_eq_right hfc).symm
 
 theorem inv_wal_2_blob_corruption_priority (k floor lastGood : Nat) (flags : StopFlags)
+    (hNoReg : flags.regressedEpoch = false)
     (hDamaged : floor > lastGood) (hCutLe : k ≤ floor) :
     judge (some { lsn := k, kind := .blob }) floor lastGood flags =
       some (.unverifiableBlob, k) := by
   have hnotle : ¬ (floor ≤ lastGood) := by omega
-  simp [judge, hnotle, hCutLe]
+  simp [judge, hNoReg, hnotle, hCutLe]
 
 inductive WalDamagePolicy where
   | truncate

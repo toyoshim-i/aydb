@@ -49,6 +49,8 @@ pub(in crate::vtab) struct Connected {
     pub(in crate::vtab) table_id: u16,
     pub(in crate::vtab) reg_token: u64,
     pub(in crate::vtab) unique_ready_gen: u64,
+    pub(in crate::vtab) secondary_ready_gen: u64,
+    pub(in crate::vtab) secondary_index_marker: Option<Vec<u8>>,
     /// The catalog had no entry for the table before this connect: it is a new table.
     pub(in crate::vtab) newly_created: bool,
 }
@@ -105,16 +107,23 @@ pub(in crate::vtab) fn connect_table(
     } else {
         None
     };
+    let want_sec_marker = secondary_index_marker_bytes(ddl);
+    let existing_sec_marker = if plan.persisted {
+        eng.secondary_index_marker_view(view, table_id)?
+    } else {
+        None
+    };
+    let sec_marker_matches = !plan.persisted || existing_sec_marker == want_sec_marker;
     let quota_registered = ddl.max_bytes == 0
         || eng
             .capped_table_state_view(view, table_id)
             .is_some_and(|state| state.max_bytes == ddl.max_bytes);
-    let (use_persisted_activation, needs_owner_quota_register) =
+    let (use_persisted_activation, needs_owner_quota_register, needs_sec_backfill) =
         if eng.check_write_allowed_for_conn(conn_id).is_err() {
-            if !(plan.persisted && quota_registered) {
+            if !(plan.persisted && quota_registered && sec_marker_matches) {
                 return Ok(None);
             }
-            (true, false)
+            (true, false, false)
         } else {
             let persisted_in_owner_tx = !is_create
                 && eng.conn_has_open_transaction(conn_id)
@@ -123,6 +132,7 @@ pub(in crate::vtab) fn connect_table(
             (
                 persisted_in_owner_tx,
                 persisted_in_owner_tx && !quota_registered && ddl.max_bytes > 0,
+                plan.persisted && !sec_marker_matches,
             )
         };
     if needs_owner_quota_register {
@@ -131,8 +141,28 @@ pub(in crate::vtab) fn connect_table(
     let reg_token = if use_persisted_activation {
         eng.activate_persisted_vtab(table_id, &ddl.table_name)
     } else {
-        register_table(eng, ddl, plan, initial_unique_marker)?
+        register_table(
+            eng,
+            ddl,
+            plan,
+            initial_unique_marker,
+            want_sec_marker.clone(),
+            newly_created,
+        )?
     };
+    let existing_sec_marker_present = existing_sec_marker.is_some();
+    if needs_sec_backfill {
+        if let Err(e) = backfill_secondary_indexes(
+            eng,
+            table_id,
+            ddl,
+            existing_sec_marker_present,
+            want_sec_marker.as_deref(),
+        ) {
+            eng.unregister_vtab_token(table_id, reg_token);
+            return Err(e);
+        }
+    }
     #[cfg(test)]
     if FAIL_CONNECT_AFTER_REGISTRATION.with(|flag| flag.replace(false)) {
         eng.unregister_vtab_token(table_id, reg_token);
@@ -163,27 +193,135 @@ pub(in crate::vtab) fn connect_table(
     } else {
         0
     };
+    let committed_sec_marker =
+        eng.secondary_index_marker_view(crate::engine::ReadView::Committed, table_id);
+    let sec_ready_matches =
+        matches!(committed_sec_marker, Ok(ref found) if found == &want_sec_marker);
+    let secondary_ready_gen = if sec_ready_matches
+        && marker_gen != 0
+        && !eng.in_active_transaction()
+        && !eng.unique_marker_modified_in_tx()
+    {
+        marker_gen
+    } else {
+        0
+    };
     Ok(Some(Connected {
         table_id,
         reg_token,
         unique_ready_gen,
+        secondary_ready_gen,
+        secondary_index_marker: want_sec_marker,
         newly_created,
     }))
 }
 
+/// Encodes the declared `indexes='...'` definition as a canonical marker payload, or `None`
+/// when no secondary indexes are declared.
+fn secondary_index_marker_bytes(ddl: &ParsedVtabDdl) -> Option<Vec<u8>> {
+    if ddl.secondary_indexes.is_empty() {
+        return None;
+    }
+    let mut defs: Vec<(u16, u16, u8)> = ddl
+        .secondary_indexes
+        .iter()
+        .map(|&(col_idx, index_id)| {
+            let coll = match ddl.col_collations.get(col_idx).copied().unwrap_or_default() {
+                crate::vtab::row_codec::ColCollation::Binary => 0u8,
+                crate::vtab::row_codec::ColCollation::NoCase => 1u8,
+                crate::vtab::row_codec::ColCollation::RTrim => 2u8,
+            };
+            (index_id, col_idx as u16, coll)
+        })
+        .collect();
+    defs.sort_unstable();
+    let mut out = Vec::with_capacity(3 + defs.len() * 5);
+    out.push(1u8);
+    out.extend_from_slice(&(defs.len() as u16).to_be_bytes());
+    for (index_id, col_idx, coll) in defs {
+        out.extend_from_slice(&index_id.to_be_bytes());
+        out.extend_from_slice(&col_idx.to_be_bytes());
+        out.push(coll);
+    }
+    Some(out)
+}
+
+/// Reconciles all rows' declared secondary-index entries (`1..0x8000`) to match `ddl`, then
+/// writes (or removes) the `0xFFFE` secondary-index definition marker.
+///
+/// Clears any existing `0xFFFE` marker BEFORE modifying row entries so a mid-backfill failure or
+/// crash never leaves the old marker intact over partially deleted index entries.
+fn backfill_secondary_indexes(
+    eng: &mut StorageEngine<OsFs>,
+    table_id: u16,
+    ddl: &ParsedVtabDdl,
+    existing_marker_present: bool,
+    want_marker: Option<&[u8]>,
+) -> io::Result<()> {
+    const CHUNK_ROWS: usize = 512;
+    if existing_marker_present {
+        eng.remove_secondary_index_marker(table_id, crate::engine::WriteDurability::BufferedFast)?;
+    }
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let (rows, next) = eng.scan_table_batch(
+            table_id,
+            cursor.as_deref().map(|pk| (pk, false)),
+            None,
+            CHUNK_ROWS,
+        )?;
+        let mut batch_rows = Vec::with_capacity(rows.len());
+        for (pk, row) in rows {
+            let mut desired = Vec::with_capacity(ddl.secondary_indexes.len());
+            for &(col_idx, index_id) in &ddl.secondary_indexes {
+                let coll = ddl.col_collations.get(col_idx).copied().unwrap_or_default();
+                let key =
+                    crate::vtab::row_codec::extract_secondary_index_key_bytes(&row, col_idx, coll)?;
+                desired.push((index_id, key));
+            }
+            batch_rows.push((pk, row.len(), desired));
+        }
+        eng.reconcile_secondary_indexes_batch(
+            table_id,
+            &batch_rows,
+            crate::engine::WriteDurability::BufferedFast,
+        )?;
+        match next {
+            Some(pk) => cursor = Some(pk),
+            None => break,
+        }
+    }
+    match want_marker {
+        Some(want) => eng.write_secondary_index_marker(table_id, want.to_vec(), ddl.durability),
+        None => eng.remove_secondary_index_marker(table_id, ddl.durability),
+    }
+}
+
 /// The writing part of a connect: catalog entry (with the table's rowid mapping marker and any
-/// empty-table UNIQUE completion marker, in the same atomic write) and capped quota. It only
-/// runs when no other connection has a transaction open. Returns the new holder registration token.
+/// empty-table UNIQUE/secondary-index completion markers, in the same atomic write) and capped
+/// quota. It only runs when no other connection has a transaction open. Returns the new holder
+/// registration token.
 fn register_table(
     eng: &mut StorageEngine<OsFs>,
     ddl: &ParsedVtabDdl,
     plan: crate::engine::VtabPlan,
     initial_unique_marker: Option<Vec<u8>>,
+    initial_secondary_marker: Option<Vec<u8>>,
+    newly_created: bool,
 ) -> io::Result<u64> {
-    let (table_id, reg_token) =
-        eng.register_vtab_plan(plan, ddl.durability, initial_unique_marker)?;
+    let (table_id, reg_token) = eng.register_vtab_plan(
+        plan,
+        ddl.durability,
+        initial_unique_marker,
+        initial_secondary_marker,
+    )?;
     if ddl.max_bytes > 0 {
         if let Err(e) = eng.register_capped_table(table_id, ddl.max_bytes) {
+            eng.unregister_vtab_token(table_id, reg_token);
+            return Err(e);
+        }
+    } else if newly_created {
+        if let Err(e) = eng.clear_stale_capped_table(table_id) {
             eng.unregister_vtab_token(table_id, reg_token);
             return Err(e);
         }
@@ -317,7 +455,7 @@ unsafe fn connect_and_register_table<'a>(
             Err(_) => return Err(SQLITE_ERROR),
         };
         if !autocommit {
-            aux.pending_ddl.disarm_tx_commit();
+            aux.pending_ddl.disarm_tx_commit_for_engine(&aux.engine);
         }
         if is_create && !eng.conn_has_open_transaction(db as usize) {
             let need_tx = if !autocommit {
@@ -331,7 +469,15 @@ unsafe fn connect_and_register_table<'a>(
                             || eng
                                 .capped_table_state_view(view, plan.table_id)
                                 .is_some_and(|state| state.max_bytes == ddl.max_bytes);
-                        !(plan.persisted && quota_registered)
+                        let sec_marker_matches = if plan.persisted {
+                            match eng.secondary_index_marker_view(view, plan.table_id) {
+                                Ok(existing) => existing == secondary_index_marker_bytes(ddl),
+                                Err(e) => return Err(io_err_to_sqlite_rc(&e)),
+                            }
+                        } else {
+                            true
+                        };
+                        !(plan.persisted && quota_registered && sec_marker_matches)
                     }
                     Err(e) => {
                         if e.kind() == io::ErrorKind::InvalidData {
@@ -392,9 +538,7 @@ unsafe fn connect_and_register_table<'a>(
                 }
             };
         }
-        let guard_create_sp = (is_create || ddl.max_bytes > 0)
-            && !began_here
-            && eng.conn_has_open_transaction(db as usize);
+        let guard_create_sp = !began_here && eng.conn_has_open_transaction(db as usize);
         if guard_create_sp {
             if let Err(e) = eng.savepoint_for_conn(db as usize, CREATE_SAVEPOINT) {
                 return Err(io_err_to_sqlite_rc(&e));
@@ -488,6 +632,8 @@ unsafe fn vtab_create_or_connect(
             table_id,
             reg_token,
             unique_ready_gen,
+            secondary_ready_gen,
+            secondary_index_marker,
             ..
         } = connected;
         let ddl_durability = ddl.durability;
@@ -513,8 +659,12 @@ unsafe fn vtab_create_or_connect(
                 &ddl.col_affinities,
             ),
             unique_ready: UniqueReadyLatch::from_verified_gen(unique_ready_gen),
+            secondary_ready: UniqueReadyLatch::from_verified_gen(secondary_ready_gen),
+            secondary_index_marker,
             unique_migration_failed: AtomicBool::new(false),
-            unique_cursor: std::sync::Mutex::new(None),
+            unique_cursor: std::sync::Mutex::new(
+                crate::vtab::unique_migration::MigrationCursor::default(),
+            ),
             col_names: ddl.col_names,
             col_affinities: ddl.col_affinities,
             col_not_null: ddl.col_not_null,
@@ -575,7 +725,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_disconnect(p_vtab: *mut sqlit
 
 fn rename_vtab_in_tx(vtab: &AydbVTab, new_name: String) -> c_int {
     let conn_id = vtab.conn_id();
-    vtab.pending_ddl.disarm_tx_commit();
+    vtab.pending_ddl.disarm_tx_commit_for_engine(&vtab.engine);
     if let Err(e) = vtab.check_schema_renames() {
         vtab.set_err(&e.to_string());
         return io_err_to_sqlite_rc(&e);

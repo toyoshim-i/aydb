@@ -233,6 +233,37 @@ fn invalidate_stale_unique_marker_if_needed(
     Ok(())
 }
 
+fn has_stale_secondary_marker(eng: &StorageEngine<OsFs>, vtab: &AydbVTab) -> io::Result<bool> {
+    let marker_gen = eng.unique_marker_gen();
+    if !eng.unique_marker_modified_in_tx() && vtab.secondary_ready.is_ready_for(marker_gen) {
+        return Ok(false);
+    }
+    let existing =
+        eng.secondary_index_marker_view(crate::engine::ReadView::Owner, vtab.table_id)?;
+    Ok(existing.is_some() && existing != vtab.secondary_index_marker)
+}
+
+fn invalidate_stale_secondary_marker_if_needed(
+    eng: &mut StorageEngine<OsFs>,
+    vtab: &AydbVTab,
+) -> io::Result<()> {
+    let marker_gen = eng.unique_marker_gen();
+    if !eng.unique_marker_modified_in_tx() && vtab.secondary_ready.is_ready_for(marker_gen) {
+        return Ok(());
+    }
+    let existing =
+        eng.secondary_index_marker_view(crate::engine::ReadView::Owner, vtab.table_id)?;
+    if existing.is_some() && existing != vtab.secondary_index_marker {
+        eng.remove_secondary_index_marker(vtab.table_id, vtab.durability)?;
+    } else if existing == vtab.secondary_index_marker {
+        vtab.secondary_ready.latch_if_committed(
+            eng.unique_marker_gen(),
+            !eng.in_active_transaction() && !eng.unique_marker_modified_in_tx(),
+        );
+    }
+    Ok(())
+}
+
 #[inline]
 fn needs_synthetic_delete_check(vtab: &AydbVTab, pk: &[u8]) -> bool {
     !(vtab.pk_rowid_alias && decode_i64_tagged_key(pk).is_some())
@@ -578,7 +609,8 @@ fn apply_upsert_write(
 ) -> io::Result<i64> {
     let in_place_same_pk =
         !plan.is_insert && plan.old_pk_opt.as_deref() == Some(plan.new_pk.as_slice());
-    let stale_marker = has_stale_unique_marker(eng, vtab)?;
+    let stale_marker =
+        has_stale_unique_marker(eng, vtab)? || has_stale_secondary_marker(eng, vtab)?;
     let removes_rows = stale_marker
         || plan.pk_conflict_to_delete.is_some()
         || !plan.unique_conflicts.is_empty()
@@ -648,7 +680,12 @@ fn apply_upsert_write(
                 known_absent: plan.known_absent,
             },
         )?;
+        eng.note_table_unique_def_write(
+            vtab.table_id,
+            (!vtab.unique_def.is_empty()).then_some(vtab.unique_def.marker_bytes()),
+        );
         invalidate_stale_unique_marker_if_needed(eng, vtab)?;
+        invalidate_stale_secondary_marker_if_needed(eng, vtab)?;
         Ok(rid)
     })?;
 
@@ -876,7 +913,7 @@ pub(in crate::vtab) unsafe extern "system" fn vtab_update(
             vtab.set_err(STALE_VTAB_ERR);
             return SQLITE_ERROR;
         }
-        vtab.pending_ddl.disarm_tx_commit();
+        vtab.pending_ddl.disarm_tx_commit_for_engine(&vtab.engine);
 
         if args.len() == 1 {
             execute_delete(&mut eng, vtab, args[0])

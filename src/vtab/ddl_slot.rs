@@ -50,9 +50,11 @@ enum ConnDdlPhase {
     Idle,
     StagedAutocommit(AutocommitDdl),
     ExplicitTx {
-        commit_hook: Option<TxCommitHook>,
+        commit_hooks: Vec<TxCommitHook>,
         renames: Vec<InTxRename>,
-        renamed_handles: Vec<(u16, Arc<std::sync::Mutex<String>>)>,
+        /// `(engine_ptr, table_id, table_name)` scoped by `Arc::as_ptr(&engine) as usize` so
+        /// multiple engines on one connection sharing `table_id` never cross-contaminate names.
+        renamed_handles: Vec<(usize, u16, Arc<std::sync::Mutex<String>>)>,
     },
 }
 
@@ -63,7 +65,7 @@ struct ConnDdlInner {
 
 enum PendingCommit {
     Autocommit(AutocommitDdl),
-    ExplicitTx(TxCommitHook),
+    ExplicitTx(Vec<TxCommitHook>),
 }
 
 /// Per-connection DDL and commit-hook state protected by a single leaf mutex.
@@ -104,14 +106,21 @@ impl ConnDdlSlot {
         match &mut inner.phase {
             ConnDdlPhase::Idle => {
                 inner.phase = ConnDdlPhase::ExplicitTx {
-                    commit_hook: Some(hook),
+                    commit_hooks: vec![hook],
                     renames: Vec::new(),
                     renamed_handles: Vec::new(),
                 };
                 true
             }
-            ConnDdlPhase::ExplicitTx { commit_hook, .. } => {
-                *commit_hook = Some(hook);
+            ConnDdlPhase::ExplicitTx { commit_hooks, .. } => {
+                if let Some(existing) = commit_hooks
+                    .iter_mut()
+                    .find(|h| Arc::ptr_eq(&h.engine, &hook.engine))
+                {
+                    *existing = hook;
+                } else {
+                    commit_hooks.push(hook);
+                }
                 true
             }
             // SQLite invokes `xSync` on a newly created virtual table before `sqlite3_commit_hook`
@@ -127,16 +136,19 @@ impl ConnDdlSlot {
         }
     }
 
-    pub(in crate::vtab) fn disarm_tx_commit(&self) {
+    pub(in crate::vtab) fn disarm_tx_commit_for_engine(
+        &self,
+        engine: &Arc<RwLock<StorageEngine<OsFs>>>,
+    ) {
         if let Ok(mut inner) = self.inner.lock() {
             if let ConnDdlPhase::ExplicitTx {
-                commit_hook,
+                commit_hooks,
                 renames,
                 renamed_handles,
             } = &mut inner.phase
             {
-                *commit_hook = None;
-                if renames.is_empty() && renamed_handles.is_empty() {
+                commit_hooks.retain(|h| !Arc::ptr_eq(&h.engine, engine));
+                if commit_hooks.is_empty() && renames.is_empty() && renamed_handles.is_empty() {
                     inner.phase = ConnDdlPhase::Idle;
                 }
             }
@@ -147,11 +159,12 @@ impl ConnDdlSlot {
         let Ok(mut inner) = self.inner.lock() else {
             return false;
         };
-        let handle_entry = (item.table_id, Arc::clone(&item.table_name));
+        let eng_key = Arc::as_ptr(&item.engine) as usize;
+        let handle_entry = (eng_key, item.table_id, Arc::clone(&item.table_name));
         match &mut inner.phase {
             ConnDdlPhase::Idle => {
                 inner.phase = ConnDdlPhase::ExplicitTx {
-                    commit_hook: None,
+                    commit_hooks: Vec::new(),
                     renames: vec![item],
                     renamed_handles: vec![handle_entry],
                 };
@@ -162,10 +175,11 @@ impl ConnDdlSlot {
                 renamed_handles,
                 ..
             } => {
-                if !renamed_handles
-                    .iter()
-                    .any(|(tid, h)| *tid == handle_entry.0 && Arc::ptr_eq(h, &handle_entry.1))
-                {
+                if !renamed_handles.iter().any(|(ek, tid, h)| {
+                    *ek == handle_entry.0
+                        && *tid == handle_entry.1
+                        && Arc::ptr_eq(h, &handle_entry.2)
+                }) {
                     renamed_handles.push(handle_entry);
                 }
                 renames.push(item);
@@ -183,11 +197,37 @@ impl ConnDdlSlot {
         }
     }
 
-    fn apply_renamed_handles(
-        eng: &StorageEngine<OsFs>,
-        handles: &[(u16, Arc<std::sync::Mutex<String>>)],
+    pub(in crate::vtab) fn clear_explicit_tx_for_engine(
+        &self,
+        engine: &Arc<RwLock<StorageEngine<OsFs>>>,
     ) {
-        for (tid, handle) in handles {
+        let eng_key = Arc::as_ptr(engine) as usize;
+        if let Ok(mut inner) = self.inner.lock() {
+            if let ConnDdlPhase::ExplicitTx {
+                commit_hooks,
+                renames,
+                renamed_handles,
+            } = &mut inner.phase
+            {
+                commit_hooks.retain(|h| !Arc::ptr_eq(&h.engine, engine));
+                renames.retain(|r| !Arc::ptr_eq(&r.engine, engine));
+                renamed_handles.retain(|(ek, _, _)| *ek != eng_key);
+                if commit_hooks.is_empty() && renames.is_empty() && renamed_handles.is_empty() {
+                    inner.phase = ConnDdlPhase::Idle;
+                }
+            }
+        }
+    }
+
+    fn apply_renamed_handles(
+        eng_key: usize,
+        eng: &StorageEngine<OsFs>,
+        handles: &[(usize, u16, Arc<std::sync::Mutex<String>>)],
+    ) {
+        for (ek, tid, handle) in handles {
+            if *ek != eng_key {
+                continue;
+            }
             if let Some(actual) = eng.active_vtab_name(*tid) {
                 if let Ok(mut name) = handle.lock() {
                     *name = actual;
@@ -196,7 +236,12 @@ impl ConnDdlSlot {
         }
     }
 
-    pub(in crate::vtab) fn sync_tx_renamed_handles(&self, eng: &StorageEngine<OsFs>) {
+    pub(in crate::vtab) fn sync_tx_renamed_handles(
+        &self,
+        engine: &Arc<RwLock<StorageEngine<OsFs>>>,
+        eng: &StorageEngine<OsFs>,
+    ) {
+        let eng_key = Arc::as_ptr(engine) as usize;
         let handles = {
             let Ok(inner) = self.inner.lock() else {
                 return;
@@ -209,7 +254,7 @@ impl ConnDdlSlot {
             };
             renamed_handles.clone()
         };
-        Self::apply_renamed_handles(eng, &handles);
+        Self::apply_renamed_handles(eng_key, eng, &handles);
     }
 
     /// Reconciles in-transaction `ALTER TABLE ... RENAME TO` operations whose schema change SQLite
@@ -278,6 +323,11 @@ impl ConnDdlSlot {
                     }
                 }
                 (None, _) | (_, None) => {
+                    if first_err.is_none() {
+                        first_err = Some(io::Error::other(
+                            "unable to query sqlite_schema while reconciling in-transaction rename",
+                        ));
+                    }
                     retry.push(item);
                 }
                 _ => {}
@@ -364,23 +414,6 @@ impl ConnDdlSlot {
         }
     }
 
-    fn cleanup_aborted_commit(pending: PendingCommit, rollback: bool) {
-        match pending {
-            PendingCommit::Autocommit(ddl) => Self::cleanup_aborted_autocommit(ddl, rollback),
-            PendingCommit::ExplicitTx(hook) => {
-                // Keep `ExplicitTx::renamed_handles` intact so SQLite's immediate `xRollback` can
-                // synchronize any remaining `AydbVTab::table_name` handles.
-                if rollback {
-                    if let Ok(mut eng) = hook.engine.write() {
-                        if eng.conn_has_open_transaction(hook.conn_id) {
-                            let _ = eng.rollback_transaction_for_conn(hook.conn_id);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     pub(in crate::vtab) fn commit_pending(&self) -> c_int {
         let pending = {
             let Ok(mut inner) = self.inner.lock() else {
@@ -396,66 +429,125 @@ impl ConnDdlSlot {
                     };
                     PendingCommit::Autocommit(ddl)
                 }
-                ConnDdlPhase::ExplicitTx { commit_hook, .. } => {
-                    let Some(hook) = commit_hook.take() else {
+                ConnDdlPhase::ExplicitTx { commit_hooks, .. } => {
+                    if commit_hooks.is_empty() {
                         return 0;
-                    };
-                    PendingCommit::ExplicitTx(hook)
+                    }
+                    PendingCommit::ExplicitTx(core::mem::take(commit_hooks))
                 }
             }
         };
-        let (engine, conn_id, durability) = match &pending {
-            PendingCommit::Autocommit(
-                AutocommitDdl::Create(h)
-                | AutocommitDdl::Drop { commit: h, .. }
-                | AutocommitDdl::Rename { commit: h, .. },
-            )
-            | PendingCommit::ExplicitTx(h) => (Arc::clone(&h.engine), h.conn_id, h.durability),
-        };
+        let is_explicit = matches!(pending, PendingCommit::ExplicitTx(_));
+        match pending {
+            PendingCommit::Autocommit(ddl) => {
+                let h = match &ddl {
+                    AutocommitDdl::Create(h)
+                    | AutocommitDdl::Drop { commit: h, .. }
+                    | AutocommitDdl::Rename { commit: h, .. } => h,
+                };
+                if let Err(msg) = Self::commit_one_hook(h) {
+                    let rollback = msg != "engine lock poisoned";
+                    Self::cleanup_aborted_autocommit(ddl, rollback);
+                    self.set_error(msg);
+                    return 1;
+                }
+            }
+            PendingCommit::ExplicitTx(hooks) => {
+                // Phase 1: prepare every participating engine BEFORE committing any of them so a
+                // prepare-stage failure (or poisoned lock/engine) rolls back all healthy engines
+                // without leaving an earlier engine permanently committed.
+                if hooks.len() > 1 {
+                    for (idx, h) in hooks.iter().enumerate() {
+                        if let Err(msg) = Self::prepare_one_hook(h) {
+                            let poisoned_self = msg == "engine lock poisoned";
+                            for (j, rem) in hooks.iter().enumerate() {
+                                if poisoned_self && j == idx {
+                                    continue;
+                                }
+                                if let Ok(mut eng) = rem.engine.write() {
+                                    if eng.conn_has_open_transaction(rem.conn_id) {
+                                        let _ = eng.rollback_transaction_for_conn(rem.conn_id);
+                                    }
+                                }
+                            }
+                            self.set_error(msg);
+                            return 1;
+                        }
+                    }
+                }
+                // Phase 2: append, sync, and publish each engine; on failure, roll back every
+                // remaining healthy engine (skipping only a hook whose own RwLock is poisoned).
+                for (idx, h) in hooks.iter().enumerate() {
+                    if let Err(msg) = Self::commit_one_hook(h) {
+                        let start = if msg == "engine lock poisoned" {
+                            idx + 1
+                        } else {
+                            idx
+                        };
+                        for rem in &hooks[start..] {
+                            if let Ok(mut eng) = rem.engine.write() {
+                                if eng.conn_has_open_transaction(rem.conn_id) {
+                                    let _ = eng.rollback_transaction_for_conn(rem.conn_id);
+                                }
+                            }
+                        }
+                        self.set_error(msg);
+                        return 1;
+                    }
+                }
+            }
+        }
+        if is_explicit {
+            self.clear_explicit_tx();
+        }
+        0
+    }
+
+    fn prepare_one_hook(h: &TxCommitHook) -> Result<(), String> {
+        let mut eng = h
+            .engine
+            .write()
+            .map_err(|_| "engine lock poisoned".to_string())?;
+        if eng.is_poisoned() {
+            return Err("engine is poisoned and must be reopened".to_string());
+        }
+        if !eng.conn_has_open_transaction(h.conn_id) {
+            return Ok(());
+        }
+        eng.prepare_commit_transaction(h.durability)
+            .map_err(|e| e.to_string())
+    }
+
+    fn commit_one_hook(h: &TxCommitHook) -> Result<(), String> {
         #[cfg(test)]
         let fail_sync: Option<Arc<AtomicBool>>;
         let step = {
-            let mut eng = match engine.write() {
-                Ok(g) => g,
-                Err(_) => {
-                    Self::cleanup_aborted_commit(pending, false);
-                    self.set_error("engine lock poisoned".to_string());
-                    return 1;
-                }
-            };
-            if !eng.conn_has_open_transaction(conn_id) {
-                drop(eng);
-                if matches!(pending, PendingCommit::ExplicitTx(_)) {
-                    self.clear_explicit_tx();
-                }
-                return 0;
+            let mut eng = h
+                .engine
+                .write()
+                .map_err(|_| "engine lock poisoned".to_string())?;
+            if eng.is_poisoned() {
+                return Err("engine is poisoned and must be reopened".to_string());
             }
-            if let Err(e) = eng.prepare_commit_transaction(durability) {
-                drop(eng);
-                Self::cleanup_aborted_commit(pending, true);
-                self.set_error(e.to_string());
-                return 1;
+            if !eng.conn_has_open_transaction(h.conn_id) {
+                return Ok(());
+            }
+            if let Err(e) = eng.prepare_commit_transaction(h.durability) {
+                return Err(e.to_string());
             }
             #[cfg(test)]
             {
                 fail_sync = Some(eng.debug_fail_wal_sync_flag());
             }
-            eng.begin_commit_for_conn(conn_id)
+            eng.begin_commit_for_conn(h.conn_id)
         };
-        if let Err(e) = complete_commit_step_for_engine(
-            &engine,
+        complete_commit_step_for_engine(
+            &h.engine,
             step,
             #[cfg(test)]
             fail_sync,
-        ) {
-            Self::cleanup_aborted_commit(pending, true);
-            self.set_error(e.to_string());
-            return 1;
-        }
-        if matches!(pending, PendingCommit::ExplicitTx(_)) {
-            self.clear_explicit_tx();
-        }
-        0
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub(in crate::vtab) fn rollback_pending(&self) {
@@ -467,16 +559,17 @@ impl ConnDdlSlot {
             ConnDdlPhase::Idle => {}
             ConnDdlPhase::StagedAutocommit(ddl) => Self::cleanup_aborted_autocommit(ddl, true),
             ConnDdlPhase::ExplicitTx {
-                commit_hook,
+                commit_hooks,
                 renamed_handles,
                 ..
             } => {
-                if let Some(hook) = commit_hook {
+                for hook in commit_hooks {
+                    let eng_key = Arc::as_ptr(&hook.engine) as usize;
                     if let Ok(mut eng) = hook.engine.write() {
                         if eng.conn_has_open_transaction(hook.conn_id) {
                             let _ = eng.rollback_transaction_for_conn(hook.conn_id);
                         }
-                        Self::apply_renamed_handles(&eng, &renamed_handles);
+                        Self::apply_renamed_handles(eng_key, &eng, &renamed_handles);
                     }
                 }
             }

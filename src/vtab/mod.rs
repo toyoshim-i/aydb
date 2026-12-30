@@ -321,10 +321,14 @@ pub(in crate::vtab) struct AydbVTab {
     pub(in crate::vtab) unique_def: unique_key::UniqueDef,
     /// Committed `unique_marker_gen` latch guarded by [`UniqueReadyLatch`].
     pub(in crate::vtab) unique_ready: UniqueReadyLatch,
+    /// Committed marker generation latch for declared secondary indexes (`0xFFFE`).
+    pub(in crate::vtab) secondary_ready: UniqueReadyLatch,
+    /// Canonical `0xFFFE` marker payload for `secondary_indexes`, or `None` when none are declared.
+    pub(in crate::vtab) secondary_index_marker: Option<Vec<u8>>,
     /// A migration attempt of this connection failed; it is not repeated until reconnect.
     pub(in crate::vtab) unique_migration_failed: AtomicBool,
-    /// Where the next `xBegin` resumes the UNIQUE index migration.
-    pub(in crate::vtab) unique_cursor: std::sync::Mutex<Option<Vec<u8>>>,
+    /// Where the next `xBegin` resumes the UNIQUE index migration (plus invalidation watermarks).
+    pub(in crate::vtab) unique_cursor: std::sync::Mutex<unique_migration::MigrationCursor>,
     pub(in crate::vtab) col_names: Vec<String>,
     pub(in crate::vtab) col_affinities: Vec<ColumnAffinity>,
     pub(in crate::vtab) col_not_null: Vec<bool>,

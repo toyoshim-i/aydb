@@ -1498,7 +1498,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         static EMPTY: std::collections::BTreeMap<Vec<u8>, crate::memtable::MemEntry> =
             std::collections::BTreeMap::new();
         let owner_tx = if src.is_owner() {
-            self.tx_state.active_tx()
+            self.tx_state.any_tx()
         } else {
             None
         };

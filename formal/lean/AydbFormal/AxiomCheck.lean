@@ -10,13 +10,17 @@ import AydbFormal
 #print axioms AydbFormal.TxFsm.inv_tx_2_prepare_honors_sync_upgrade
 #print axioms AydbFormal.TxFsm.inv_tx_3_normal_write_budget_reject_preserves_state
 #print axioms AydbFormal.TxFsm.inv_tx_3_normal_write_invalidates_prepare
+#print axioms AydbFormal.TxFsm.inv_tx_3_sync_in_flight_rejects_write
+#print axioms AydbFormal.TxFsm.inv_tx_3_sync_in_flight_finish_requires_empty_pending
 #print axioms AydbFormal.TxFsm.inv_tx_3_sync_in_flight_rollback_poisons
+#print axioms AydbFormal.TxFsm.inv_tx_3_sync_in_flight_other_conn_rollback_busy
 #print axioms AydbFormal.TxFsm.inv_tx_4_poison_monotonic
 #print axioms AydbFormal.TxFsm.inv_tx_4_poison_monotonic_trace
 #print axioms AydbFormal.TxFsm.inv_tx_4_poison_no_mutating_effects
 #print axioms AydbFormal.TxFsm.inv_tx_5_statement_active_iff
 #print axioms AydbFormal.TxFsm.inv_tx_5_release_truncates_and_preserves_owner
 #print axioms AydbFormal.TxFsm.inv_tx_5_rollback_to_restores_watermark
+#print axioms AydbFormal.TxFsm.inv_tx_5_native_rollback_to_requires_exact_id
 
 #print axioms AydbFormal.UniqueProtocol.unique_well_formed_init
 #print axioms AydbFormal.UniqueProtocol.unique_well_formed_step
@@ -41,6 +45,7 @@ import AydbFormal
 #print axioms AydbFormal.WalRecovery.inv_wal_1_walk_chain_prefix_sound
 #print axioms AydbFormal.WalRecovery.inv_wal_1_complete_transactions_drops_unclosed_multi_chunk
 #print axioms AydbFormal.WalRecovery.inv_wal_2_judge_iff_floor_gt_last_good
+#print axioms AydbFormal.WalRecovery.inv_wal_2_judge_regressed_epoch_always_damaged
 #print axioms AydbFormal.WalRecovery.inv_wal_2_judge_first_lost_eq_min
 #print axioms AydbFormal.WalRecovery.inv_wal_2_blob_corruption_priority
 #print axioms AydbFormal.WalRecovery.inv_wal_3_fail_policy_non_mutation

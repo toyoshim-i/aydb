@@ -57,6 +57,9 @@ pub enum WalDamageReason {
     /// A current-epoch sector was written in another WAL format version (including the old
     /// format), with acknowledged data beyond the lost range.
     UnsupportedFormat,
+    /// Metadata (`boot_meta.db`) regressed behind a newer generation or a CRC-valid WAL sector
+    /// from a future epoch was observed on disk.
+    MetadataRegressed,
 }
 
 /// A loss of acknowledged commits found by recovery.
@@ -92,6 +95,7 @@ impl std::fmt::Display for WalDamageReason {
             Self::CorruptSector => "a log sector is corrupt",
             Self::AcknowledgedTailLost => "the log ends below an acknowledged commit",
             Self::UnsupportedFormat => "a log sector has an unsupported format version",
+            Self::MetadataRegressed => "metadata regressed behind a newer log epoch",
         })
     }
 }
@@ -245,6 +249,7 @@ where
 pub(crate) struct StopFlags {
     pub unsupported_format: bool,
     pub corrupt_sector: bool,
+    pub regressed_epoch: bool,
 }
 
 /// Applies the damage rule of ARCHITECTURE.md 4.6.4: the WAL is damaged if and only if the batch
@@ -266,9 +271,12 @@ pub(crate) fn judge(
     flags: StopFlags,
 ) -> Option<(WalDamageReason, u64)> {
     if floor <= last_good {
-        // Nothing acknowledged is missing: the unsynced tail of a power cut, however the
-        // buffered stream was persisted.
-        return None;
+        // Nothing acknowledged within the expected epoch is missing unless metadata regressed
+        // behind a newer CRC-valid WAL epoch.
+        return flags.regressed_epoch.then_some((
+            WalDamageReason::MetadataRegressed,
+            last_good.saturating_add(1),
+        ));
     }
     let (lost, base) = match cut {
         Some(c) if c.lsn <= floor => {
@@ -283,12 +291,16 @@ pub(crate) fn judge(
         Some(c) if c.kind == CutKind::Link => (floor, WalDamageReason::MissingPredecessor),
         _ => (floor, WalDamageReason::AcknowledgedTailLost),
     };
-    let reason = match base {
-        // A blob that rotted is the cause whatever else is wrong with the logs.
-        WalDamageReason::UnverifiableBlob => base,
-        _ if flags.unsupported_format => WalDamageReason::UnsupportedFormat,
-        _ if flags.corrupt_sector => WalDamageReason::CorruptSector,
-        _ => base,
+    let reason = if flags.regressed_epoch {
+        WalDamageReason::MetadataRegressed
+    } else {
+        match base {
+            // A blob that rotted is the cause whatever else is wrong with the logs.
+            WalDamageReason::UnverifiableBlob => base,
+            _ if flags.unsupported_format => WalDamageReason::UnsupportedFormat,
+            _ if flags.corrupt_sector => WalDamageReason::CorruptSector,
+            _ => base,
+        }
     };
     Some((reason, lost))
 }
@@ -485,6 +497,10 @@ pub struct TwoStreamRecoveryResult {
     /// Catalog records from transactions that were neither replayed nor returned in
     /// `discarded_txs` (straddling or incomplete multi-chunk transactions), sorted by LSN.
     pub(crate) skipped_catalog_records: Vec<(u64, Vec<WalRecord>)>,
+    /// Highest CRC-valid epoch strictly greater than `sync_epoch` observed in `wal_sync.db`.
+    pub(crate) max_future_sync_epoch: Option<u64>,
+    /// Highest CRC-valid epoch strictly greater than `buf_epoch` observed in `wal_buf.db`.
+    pub(crate) max_future_buf_epoch: Option<u64>,
 }
 
 /// Recovers both `wal_sync.db` and `wal_buf.db` as one log (ARCHITECTURE.md 4.6): the batches
@@ -602,10 +618,13 @@ fn recover_ordered<V>(
 where
     V: FnMut(&[u8], &BlobPtr) -> io::Result<bool>,
 {
+    let max_future_sync_epoch = sync_rec.max_future_epoch;
+    let max_future_buf_epoch = buf_rec.max_future_epoch;
     let flags = StopFlags {
         unsupported_format: sync_rec.unsupported_format.is_some()
             || buf_rec.unsupported_format.is_some(),
         corrupt_sector: sync_rec.corrupt_sectors > 0 || buf_rec.corrupt_sectors > 0,
+        regressed_epoch: max_future_sync_epoch.is_some() || max_future_buf_epoch.is_some(),
     };
     let mut report = WalRecoveryReport {
         torn_tail_sectors: StreamCounts {
@@ -711,5 +730,7 @@ where
         report,
         discarded_txs,
         skipped_catalog_records,
+        max_future_sync_epoch,
+        max_future_buf_epoch,
     })
 }

@@ -112,7 +112,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         durability: WriteDurability,
     ) -> io::Result<u16> {
         let plan = self.plan_vtab_registration(table_name, explicit_id)?;
-        self.register_vtab_plan(plan, durability, None)
+        self.register_vtab_plan(plan, durability, None, None)
             .map(|(id, _)| id)
     }
 
@@ -152,6 +152,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         plan: VtabPlan,
         durability: WriteDurability,
         initial_unique_marker: Option<Vec<u8>>,
+        initial_secondary_marker: Option<Vec<u8>>,
     ) -> io::Result<(u16, u64)> {
         let VtabPlan {
             norm_name,
@@ -166,8 +167,8 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                     "virtual table name exceeds maximum catalog key length",
                 ));
             }
-            // The rowid mapping marker (and initial UNIQUE completion marker for an empty new
-            // table) goes in the same batch: a table is either absent, or in the catalog with
+            // The rowid mapping marker (and initial UNIQUE/secondary-index markers for an empty
+            // new table) goes in the same batch: a table is either absent, or in the catalog with
             // its markers, never half created.
             let mut records = vec![
                 WalRecord::PutInline {
@@ -176,8 +177,14 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                 },
                 rowid::rowid_marker_record(chosen_id),
             ];
+            let has_rows = if initial_unique_marker.is_some() || initial_secondary_marker.is_some()
+            {
+                self.table_has_any_primary_row(chosen_id)?
+            } else {
+                false
+            };
             let wrote_unique_marker = if let Some(marker_val) = initial_unique_marker {
-                if !self.table_has_any_primary_row(chosen_id)? {
+                if !has_rows {
                     records.push(unique_index::unique_marker_record(chosen_id, marker_val));
                     true
                 } else {
@@ -186,6 +193,14 @@ impl<FS: PlatformFs> StorageEngine<FS> {
             } else {
                 false
             };
+            if let Some(sec_marker_val) = initial_secondary_marker {
+                if !has_rows {
+                    records.push(unique_index::secondary_index_marker_record(
+                        chosen_id,
+                        sec_marker_val,
+                    ));
+                }
+            }
             self.commit_wal_and_memtable(records, durability)?;
             if wrote_unique_marker {
                 self.note_unique_marker_changed();
@@ -298,8 +313,16 @@ impl<FS: PlatformFs> StorageEngine<FS> {
                     }
                     id
                 } else {
+                    let start_capped = if view == ReadView::Committed {
+                        self.tx_state.start_meta().map(|s| &s.capped_tables)
+                    } else {
+                        None
+                    };
                     find_free_table_id(|id| {
-                        active_vtab_ids.contains_key(&id) || persisted_id_to_name.contains_key(&id)
+                        active_vtab_ids.contains_key(&id)
+                            || persisted_id_to_name.contains_key(&id)
+                            || self.capped_tables.contains_key(&id)
+                            || start_capped.is_some_and(|m| m.contains_key(&id))
                     })?
                 }
             }
@@ -644,6 +667,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         scope: WriteScope,
     ) -> io::Result<()> {
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
         let old_norm = normalize_vtab_ident(old_name);
         let new_norm = normalize_vtab_ident(new_name);
@@ -757,6 +781,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         durability: WriteDurability,
     ) -> io::Result<()> {
         self.check_not_poisoned()?;
+        self.check_not_sync_in_flight()?;
         self.drain_group_for_autocommit()?;
         let mut records = Vec::new();
         let mut dead_ptrs = Vec::new();
@@ -807,7 +832,7 @@ impl<FS: PlatformFs> StorageEngine<FS> {
         // TxBegin/TxCommit framing and WAL growth let a table larger than the WAL be dropped
         // atomically. Dropping a table is exempt from `max_transaction_bytes` both standalone and
         // inside a staged DDL transaction.
-        let internal_tx = !self.tx_state.is_active();
+        let internal_tx = !self.tx_state.is_in_tx();
         if internal_tx {
             self.begin_transaction();
         }

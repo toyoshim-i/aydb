@@ -981,7 +981,7 @@ fn stale_vtab_token_skips_migration_without_touching_replacement_table() {
         let mut eng = fx.engine.write().unwrap();
         let plan = eng.plan_vtab_registration("t_old", Some(2)).unwrap();
         let (tid, tok) = eng
-            .register_vtab_plan(plan, WriteDurability::BufferedFast, None)
+            .register_vtab_plan(plan, WriteDurability::BufferedFast, None, None)
             .unwrap();
         assert_eq!(tid, 2);
         for i in 0..8 {
@@ -1043,7 +1043,7 @@ fn stale_vtab_token_skips_migration_without_touching_replacement_table() {
         let mut eng = fx.engine.write().unwrap();
         eng.drop_table(2, Some("t_old")).unwrap();
         let plan = eng.plan_vtab_registration("t_new", Some(2)).unwrap();
-        eng.register_vtab_plan(plan, WriteDurability::BufferedFast, None)
+        eng.register_vtab_plan(plan, WriteDurability::BufferedFast, None, None)
             .unwrap();
         let pk = SqlValue::Text("r0".into()).to_key_bytes();
         let row = encode_row(&[
@@ -1340,7 +1340,9 @@ fn connect_table_does_not_latch_uncommitted_owner_marker() {
         let plan = eng
             .plan_vtab_registration(&ddl.table_name, Some(4))
             .unwrap();
-        let (tid, _) = eng.register_vtab_plan(plan, ddl.durability, None).unwrap();
+        let (tid, _) = eng
+            .register_vtab_plan(plan, ddl.durability, None, None)
+            .unwrap();
         assert_eq!(tid, 4);
     }
 
@@ -1948,4 +1950,78 @@ fn export_formal_traces_unique_protocol() {
                 .expect("write unique_protocol_scenarios.ndjson");
         }
     }
+}
+
+#[test]
+fn chunked_unique_migration_resets_cursor_on_mismatched_writer_behind_cursor() {
+    let tmp = TempTestDir::new("unique_mig_cursor_reset");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let engine = Arc::new(RwLock::new(
+        StorageEngine::open(fs, EngineConfig::default()).unwrap(),
+    ));
+
+    // Conn 2 connects WITHOUT UNIQUE and populates >4096 rows so migration takes 2 chunks.
+    let conn2 = SqliteConnection::open_in_memory().unwrap();
+    conn2.register_aydb_module(Arc::clone(&engine)).unwrap();
+    conn2
+        .execute_batch(
+            "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='k INTEGER PRIMARY KEY, u TEXT');",
+        )
+        .unwrap();
+    conn2.execute_batch("BEGIN;").unwrap();
+    for k in 1..=4500i64 {
+        conn2
+            .execute_batch(&format!("INSERT INTO t VALUES ({k}, 'v{k}');"))
+            .unwrap();
+    }
+    conn2.execute_batch("COMMIT;").unwrap();
+
+    // Conn 1 connects WITH `u TEXT UNIQUE` — migration is lazy (runs in chunks on `xBegin`).
+    let conn1 = SqliteConnection::open_in_memory().unwrap();
+    conn1.register_aydb_module(Arc::clone(&engine)).unwrap();
+    conn1
+        .execute_batch(
+            "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='k INTEGER PRIMARY KEY, u TEXT UNIQUE');",
+        )
+        .unwrap();
+    assert!(marker_of(&engine, 1).is_none());
+
+    // First write tx on Conn 1 advances migration through chunk 1 (first 4096 rows), leaving
+    // the cursor past `k = 0` and the marker still absent.
+    conn1
+        .execute_batch("BEGIN; INSERT INTO t VALUES (9001, 'new1'); COMMIT;")
+        .unwrap();
+    assert!(
+        marker_of(&engine, 1).is_none(),
+        "4500-row table must not finish migration in a single 4096-row chunk"
+    );
+
+    // Concurrent writer Conn 2 (without UNIQUE) inserts `k = 0` BEHIND Conn 1's cursor without
+    // writing a UNIQUE index entry.
+    conn2
+        .execute_batch("INSERT INTO t VALUES (0, 'DUP_BEHIND_CURSOR');")
+        .unwrap();
+
+    // Drive Conn 1 until migration finishes (must reset cursor to 0 and index `k = 0`).
+    for i in 0..10 {
+        conn1
+            .execute_batch(&format!("DELETE FROM t WHERE k = {};", -100 - i))
+            .unwrap();
+        if marker_of(&engine, 1).is_some() {
+            break;
+        }
+    }
+    assert!(
+        marker_of(&engine, 1).is_some(),
+        "migration must complete after resetting cursor"
+    );
+
+    // Attempting to insert a duplicate of `'DUP_BEHIND_CURSOR'` via Conn 1 MUST be rejected!
+    let err = conn1
+        .execute_batch("INSERT INTO t VALUES (9002, 'DUP_BEHIND_CURSOR');")
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("constraint"),
+        "expected UNIQUE constraint failure after cursor reset, got: {err}"
+    );
 }

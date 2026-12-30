@@ -976,6 +976,12 @@ impl<F: PlatformFile> WalStreamWriter<F> {
                 sectors_touched: 0,
             });
         }
+        if remaining.len() > MAX_WAL_REASSEMBLED_BATCH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL batch exceeds maximum reassembled batch size",
+            ));
+        }
 
         // First, calculate accurately how many sectors this batch will require so we never
         // write half a batch before discovering that the ring is full!
@@ -1240,6 +1246,9 @@ pub struct SingleStreamRecovery {
     /// The first current-epoch sector with a valid CRC but a format version other than
     /// [`WAL_FORMAT_VERSION`].
     pub(crate) unsupported_format: Option<UnsupportedWalFormat>,
+    /// Highest CRC-valid sector epoch strictly greater than `expected_epoch`, if any.
+    /// Signals that `boot_meta.db` regressed behind an epoch that was already written to disk.
+    pub(crate) max_future_epoch: Option<u64>,
 }
 
 /// A sector that is intact (current epoch, valid CRC) but written in another WAL format version.
@@ -1256,9 +1265,12 @@ enum SectorScan {
     /// The ordinary end of the log: a sector that was never written (all zeros), or an intact
     /// sector (valid CRC32C) of an older epoch.
     EndOfLog,
-    /// Its epoch is not the expected one, and it is not an intact older sector: a newer epoch,
-    /// or an older one whose CRC32C fails (a torn write).
+    /// Its epoch is not the expected one, and it is not an intact older or future sector: a torn
+    /// write of another epoch.
     OtherEpoch,
+    /// A CRC-verified sector carrying an epoch strictly newer than `expected_epoch`, proving
+    /// that metadata regressed behind an already-used WAL epoch.
+    FutureEpoch(u64),
     /// The CRC32C failed, or the contents did not parse (batches found before the bad spot in
     /// the same sector were still delivered).
     Corrupt,
@@ -1288,6 +1300,10 @@ fn scan_sector(
     let expected_crc = u32::from_le_bytes(sector[0..4].try_into().unwrap());
     if !verify_other_epoch_crc {
         if sector_epoch != expected_epoch {
+            if sector_epoch > expected_epoch && crc32c(&sector[4..WAL_SECTOR_SIZE]) == expected_crc
+            {
+                return SectorScan::FutureEpoch(sector_epoch);
+            }
             return SectorScan::OtherEpoch;
         }
         if expected_epoch == 0 && sector.iter().all(|&b| b == 0) {
@@ -1298,13 +1314,14 @@ fn scan_sector(
             return SectorScan::EndOfLog;
         }
         if sector_epoch != expected_epoch {
-            let intact = sector_epoch < expected_epoch
-                && crc32c(&sector[4..WAL_SECTOR_SIZE]) == expected_crc;
-            return if intact {
-                SectorScan::EndOfLog
-            } else {
-                SectorScan::OtherEpoch
-            };
+            if crc32c(&sector[4..WAL_SECTOR_SIZE]) == expected_crc {
+                return if sector_epoch < expected_epoch {
+                    SectorScan::EndOfLog
+                } else {
+                    SectorScan::FutureEpoch(sector_epoch)
+                };
+            }
+            return SectorScan::OtherEpoch;
         }
     }
     if crc32c(&sector[4..WAL_SECTOR_SIZE]) != expected_crc {
@@ -1340,15 +1357,20 @@ fn scan_sector(
 
         match frag_type {
             FragmentType::Full => {
-                // A previous `First`/`Middle` chain left dangling by a crash is discarded.
-                *partial = None;
+                // Inside the valid prefix (`!lenient`), a dangling `First`/`Middle` chain proves
+                // that intervening fragment(s) were lost or corrupted.
+                if partial.take().is_some() && !lenient {
+                    return SectorScan::Corrupt;
+                }
                 match WalBatch::decode(frag_data) {
                     Ok(batch) => out.push(batch),
                     Err(_) => return SectorScan::Corrupt,
                 }
             }
             FragmentType::First => {
-                // Also discards any prior dangling `First`/`Middle` chain.
+                if partial.take().is_some() && !lenient {
+                    return SectorScan::Corrupt;
+                }
                 let mut buf = Vec::new();
                 if buf.try_reserve(frag_data.len()).is_err() {
                     *partial = None;
@@ -1461,7 +1483,16 @@ pub fn recover_single_wal_stream_with_mode<F: PlatformFile>(
                 stopped = true;
                 partial_batch_buf = None;
             }
+            SectorScan::FutureEpoch(epoch) => {
+                rec.max_future_epoch = Some(rec.max_future_epoch.map_or(epoch, |p| p.max(epoch)));
+                stopped = true;
+                partial_batch_buf = None;
+            }
             SectorScan::Corrupt => {
+                // Advance past sector 0 if earlier intact fragments in it were already delivered.
+                if !rec.batches.is_empty() {
+                    rec.next_sector_idx = 1;
+                }
                 rec.corrupt_sectors += 1;
                 stopped = true;
                 partial_batch_buf = None;
@@ -1499,6 +1530,7 @@ pub fn recover_single_wal_stream_with_mode<F: PlatformFile>(
             } else {
                 &mut rec.batches
             };
+            let delivered_before = out.len();
             match scan_sector(
                 sector,
                 expected_epoch,
@@ -1514,11 +1546,20 @@ pub fn recover_single_wal_stream_with_mode<F: PlatformFile>(
                     continue;
                 }
                 SectorScan::EndOfLog => match scan_mode {
-                    WalScanMode::StopAtEndOfLog => break 'scan,
-                    WalScanMode::FullScan => {}
+                    WalScanMode::StopAtEndOfLog if rec.max_future_epoch.is_none() => break 'scan,
+                    WalScanMode::StopAtEndOfLog | WalScanMode::FullScan => {}
                 },
                 SectorScan::OtherEpoch => {}
-                SectorScan::Corrupt => rec.corrupt_sectors += 1,
+                SectorScan::FutureEpoch(epoch) => {
+                    rec.max_future_epoch =
+                        Some(rec.max_future_epoch.map_or(epoch, |p| p.max(epoch)));
+                }
+                SectorScan::Corrupt => {
+                    if !stopped && out.len() > delivered_before {
+                        rec.next_sector_idx = sec_idx + i + 1;
+                    }
+                    rec.corrupt_sectors += 1;
+                }
                 SectorScan::OtherVersion(version) => {
                     rec.unsupported_format.get_or_insert(UnsupportedWalFormat {
                         sector_idx: sec_idx + i,
@@ -1692,7 +1733,7 @@ mod kani_proofs {
     fn verify_wal_batch_header_and_crc_validation() {
         let buf: [u8; 36] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 20);
+        kani::assume(len <= buf.len());
         let _ = WalBatch::parse_header_and_verify_crc(&buf[..len]);
 
         let lsn: u64 = kani::any();

@@ -47,6 +47,8 @@ struct RecoveredWalState<F: PlatformFile> {
     sync_wal: WalStreamWriter<F>,
     buf_wal: WalStreamWriter<F>,
     max_recovered_lsn: u64,
+    sync_epoch_floor: u64,
+    buf_epoch_floor: u64,
     wal_report: WalRecoveryReport,
     replayed_wal: bool,
     salvaged: Vec<SalvagedTx>,
@@ -480,7 +482,11 @@ fn recover_wal_and_salvage<FS: PlatformFs>(
         config.buf_wal_mode,
     )?;
 
-    let scan_mode = if with_salvage || config.wal_damage_policy == WalDamagePolicy::Fail {
+    let regressed_epochs = meta_mgr.regressed_from_epochs();
+    let scan_mode = if with_salvage
+        || config.wal_damage_policy == WalDamagePolicy::Fail
+        || regressed_epochs.is_some()
+    {
         WalScanMode::FullScan
     } else {
         WalScanMode::StopAtEndOfLog
@@ -503,6 +509,31 @@ fn recover_wal_and_salvage<FS: PlatformFs>(
             },
         },
     )?;
+
+    if regressed_epochs.is_some() {
+        match rec.report.damage.as_mut() {
+            Some(damage) => {
+                damage.reason = crate::wal::WalDamageReason::MetadataRegressed;
+            }
+            None => {
+                rec.report.damage = Some(crate::wal::WalDamage {
+                    reason: crate::wal::WalDamageReason::MetadataRegressed,
+                    first_lost_lsn: rec.max_recovered_lsn.saturating_add(1),
+                    last_lsn_seen: rec.max_recovered_lsn,
+                    discarded_batches: crate::wal::StreamCounts::default(),
+                    unsalvageable: 0,
+                });
+            }
+        }
+    }
+    let sync_epoch_floor = state_snapshot
+        .sync_wal_epoch
+        .max(rec.max_future_sync_epoch.unwrap_or(0))
+        .max(regressed_epochs.map_or(0, |(s, _)| s));
+    let buf_epoch_floor = state_snapshot
+        .buf_wal_epoch
+        .max(rec.max_future_buf_epoch.unwrap_or(0))
+        .max(regressed_epochs.map_or(0, |(_, b)| b));
 
     // Salvage reads blobs that the reconciliation below may prune, so it comes first. It only
     // reads, so under `Fail` nothing is written yet either. It runs only when damage was
@@ -575,6 +606,8 @@ fn recover_wal_and_salvage<FS: PlatformFs>(
             sync_wal,
             buf_wal,
             max_recovered_lsn: rec.max_recovered_lsn,
+            sync_epoch_floor,
+            buf_epoch_floor,
             wal_report,
             replayed_wal,
             salvaged,
@@ -878,6 +911,7 @@ fn finalize_open_engine<FS: PlatformFs>(
         in_flight_autocommit_blob_starts: Vec::new(),
         active_vtab_ids: HashMap::new(),
         unique_marker_gen: 1,
+        table_unique_def_writes: HashMap::new(),
         next_vtab_token: 1,
         active_vtab_holders: HashMap::new(),
         mutation_epoch: 0,
@@ -923,14 +957,19 @@ fn finalize_open_engine<FS: PlatformFs>(
     // already be on disk (write-back reordering before a crash). If we kept the epoch, new
     // writes would restart at that halt point and a later recovery could run past the new
     // data into those stale same-epoch sectors, replaying batches that were never recovered
-    // the first time (with colliding LSNs). A fresh epoch makes every pre-crash sector
-    // unreadable as part of the new stream. Cost: one boot_meta commit per open.
+    // the first time (with colliding LSNs). A fresh epoch strictly above any future epoch seen
+    // on disk (or in a regressed primary slot header) makes every pre-crash sector unreadable
+    // as part of the new stream. Cost: one boot_meta commit per open.
     // Rotation must precede reconciliation, which appends to the WAL.
+    let sync_floor = wal.sync_epoch_floor;
+    let buf_floor = wal.buf_epoch_floor;
     if !engine.memtable.is_empty() {
-        engine.flush_memtable()?;
+        engine.flush_memtable_with_epoch_floors(sync_floor, buf_floor)?;
     } else {
-        engine.rotate_wal_epochs_only_with_quotas(
+        engine.rotate_wal_epochs_only_with_floors(
             wal.replayed_wal && !engine.capped_tables.is_empty(),
+            sync_floor,
+            buf_floor,
         )?;
     }
 

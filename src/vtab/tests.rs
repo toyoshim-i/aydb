@@ -2649,21 +2649,35 @@ fn background_worker_relocates_and_reclaims_fragmented_std_blobs() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let fragmented = engine.read().unwrap().has_fragmented_std_blobs(0.5);
+        if !fragmented {
+            break;
+        }
         let std_files: Vec<String> = fs
             .list_files()
             .unwrap()
             .into_iter()
             .filter(|f| f.starts_with("blob_std_"))
             .collect();
-        if !fragmented && !std_files.contains(&fragmented_file) {
-            break;
-        }
         assert!(
             std::time::Instant::now() < deadline,
             "background worker did not relocate fragmented blobs (fragmented={fragmented}, files={std_files:?})"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    // Advance one metadata generation past the standby slot so the deferred unlink completes.
+    conn.execute_batch("INSERT INTO t_reloc VALUES (99, x'01');")
+        .unwrap();
+    engine.write().unwrap().flush_memtable().unwrap();
+    let std_files: Vec<String> = fs
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .filter(|f| f.starts_with("blob_std_"))
+        .collect();
+    assert!(
+        !std_files.contains(&fragmented_file),
+        "expected {fragmented_file} reclaimed after standby slot rotates, got {std_files:?}"
+    );
 
     for i in 2..10i64 {
         let row = conn
@@ -3088,8 +3102,10 @@ fn vtab_best_index_handles_zero_constraints_with_null_pointers() {
         durability: WriteDurability::BufferedFast,
         unique_def: unique_key::UniqueDef::from_columns(&[], &[], &[]),
         unique_ready: UniqueReadyLatch::from_verified_gen(1),
+        secondary_ready: UniqueReadyLatch::from_verified_gen(1),
+        secondary_index_marker: None,
         unique_migration_failed: AtomicBool::new(false),
-        unique_cursor: std::sync::Mutex::new(None),
+        unique_cursor: std::sync::Mutex::new(unique_migration::MigrationCursor::default()),
         col_names: vec!["k".into(), "v".into()],
         col_affinities: vec![ColumnAffinity::Integer, ColumnAffinity::Text],
         col_not_null: vec![true, false],
@@ -5370,7 +5386,7 @@ fn conn_ddl_slot_disarm_and_failed_commit_preserve_renamed_handles() {
         durability: WriteDurability::SyncTransactional,
     }));
 
-    slot.disarm_tx_commit();
+    slot.disarm_tx_commit_for_engine(&engine);
     assert!(
         slot.is_occupied(),
         "disarming TxCommit must preserve renamed_handles in ExplicitTx"
@@ -5403,7 +5419,7 @@ fn conn_ddl_slot_disarm_and_failed_commit_preserve_renamed_handles() {
 
     let eng = engine.read().unwrap();
     assert!(!eng.conn_has_open_transaction(conn_id));
-    slot.sync_tx_renamed_handles(&eng);
+    slot.sync_tx_renamed_handles(&engine, &eng);
     drop(eng);
     assert_eq!(table_name.lock().unwrap().as_str(), "t_old");
 
@@ -5565,4 +5581,593 @@ fn export_formal_traces_vtab_sqlite() {
                 .expect("write tx_fsm_vtab_sqlite.ndjson");
         }
     }
+}
+
+#[test]
+fn reconnect_adding_or_removing_secondary_index_backfills_and_cleans_marker() {
+    let tmp = TempTestDir::new("sec_idx_backfill");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let engine = Arc::new(RwLock::new(
+        StorageEngine::open(fs, EngineConfig::default()).unwrap(),
+    ));
+    {
+        let c1 = SqliteConnection::open_in_memory().unwrap();
+        c1.register_aydb_module(Arc::clone(&engine)).unwrap();
+        c1.execute_batch(
+            "CREATE VIRTUAL TABLE items USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, tag TEXT');
+             INSERT INTO items VALUES (1, 'urgent'), (2, 'normal');",
+        )
+        .unwrap();
+    }
+    {
+        let c2 = SqliteConnection::open_in_memory().unwrap();
+        c2.register_aydb_module(Arc::clone(&engine)).unwrap();
+        c2.execute_batch(
+            "CREATE VIRTUAL TABLE items USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, tag TEXT', indexes='tag');",
+        )
+        .unwrap();
+        assert_eq!(
+            c2.query_all("SELECT id FROM items WHERE tag = 'urgent'", &[])
+                .unwrap(),
+            vec![vec![SqlValue::Integer(1)]]
+        );
+        assert!(
+            engine
+                .read()
+                .unwrap()
+                .secondary_index_marker_view(crate::engine::ReadView::Committed, 1)
+                .unwrap()
+                .is_some()
+        );
+    }
+    {
+        let c3 = SqliteConnection::open_in_memory().unwrap();
+        c3.register_aydb_module(Arc::clone(&engine)).unwrap();
+        c3.execute_batch(
+            "CREATE VIRTUAL TABLE items USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, tag TEXT');",
+        )
+        .unwrap();
+        assert!(
+            engine
+                .read()
+                .unwrap()
+                .secondary_index_marker_view(crate::engine::ReadView::Committed, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            engine
+                .write()
+                .unwrap()
+                .test_live_entry_keys(1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn zombie_quota_not_inherited_by_new_uncapped_table() {
+    let tmp = TempTestDir::new("zombie_quota_skip");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let engine = Arc::new(RwLock::new(
+        StorageEngine::open(fs, EngineConfig::default()).unwrap(),
+    ));
+    engine
+        .write()
+        .unwrap()
+        .register_capped_table(1, 180)
+        .unwrap();
+    let conn = SqliteConnection::open_in_memory().unwrap();
+    conn.register_aydb_module(Arc::clone(&engine)).unwrap();
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE plain_t USING aydb(columns='id INTEGER PRIMARY KEY, body TEXT');",
+    )
+    .unwrap();
+    for i in 0..10i64 {
+        let sql =
+            format!("INSERT INTO plain_t VALUES ({i}, 'payload_{i:02}_01234567890123456789');");
+        conn.execute_batch(&sql).unwrap();
+    }
+    assert_eq!(
+        conn.query_all("SELECT COUNT(*) FROM plain_t", &[]).unwrap(),
+        vec![vec![SqlValue::Integer(10)]]
+    );
+}
+
+#[test]
+fn corrupt_evict_reinsert_succeeds_after_select() {
+    let tmp = TempTestDir::new("corrupt_evict_reinsert");
+    let mut cfg = EngineConfig::default();
+    cfg.inline_threshold_bytes = 32;
+    cfg.blob_cache_bytes = 0;
+    {
+        let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+        let engine = Arc::new(RwLock::new(StorageEngine::open(fs, cfg.clone()).unwrap()));
+        let conn = SqliteConnection::open_in_memory().unwrap();
+        conn.register_aydb_module(Arc::clone(&engine)).unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING aydb(table_id=1, on_corrupt='evict', columns='id INTEGER PRIMARY KEY, body BLOB');
+             INSERT INTO t VALUES (1, zeroblob(200));",
+        )
+        .unwrap();
+        engine.write().unwrap().checkpoint().unwrap();
+    }
+    for entry in std::fs::read_dir(&tmp.path).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("blob_std_"))
+        {
+            let mut data = std::fs::read(&path).unwrap();
+            let last = data.len() - 1;
+            data[last] ^= 0xFF;
+            std::fs::write(&path, data).unwrap();
+        }
+    }
+    let fs = Arc::new(OsFs::open(&tmp.path, false).unwrap());
+    let engine = Arc::new(RwLock::new(StorageEngine::open(fs, cfg).unwrap()));
+    let conn = SqliteConnection::open_in_memory().unwrap();
+    conn.register_aydb_module(Arc::clone(&engine)).unwrap();
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE t USING aydb(table_id=1, on_corrupt='evict', columns='id INTEGER PRIMARY KEY, body BLOB');",
+    )
+    .unwrap();
+    assert!(conn.query_all("SELECT * FROM t", &[]).unwrap().is_empty());
+    conn.execute_batch("INSERT INTO t VALUES (1, x'0102');")
+        .unwrap();
+    assert_eq!(
+        conn.query_all("SELECT id, body FROM t", &[]).unwrap(),
+        vec![vec![SqlValue::Integer(1), SqlValue::Blob(vec![1, 2])]]
+    );
+}
+
+#[test]
+fn in_constraint_index_at_or_above_32_matches_sqlite() {
+    let cols: String = (0..33)
+        .map(|i| {
+            if i == 0 {
+                "c0 TEXT PRIMARY KEY".to_string()
+            } else {
+                format!("c{i} TEXT")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let vals: String = (0..33)
+        .map(|i| format!("'{i}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let where_clause: String = (0..32)
+        .map(|i| format!("c{i} = '{i}'"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let query = format!("SELECT c0 FROM t WHERE {where_clause} AND c32 IN ('32', '32');");
+
+    let native = SqliteConnection::open_in_memory().unwrap();
+    native
+        .execute_batch(&format!(
+            "CREATE TABLE t({cols}); INSERT INTO t VALUES({vals});"
+        ))
+        .unwrap();
+    let expected = native.query_all(&query, &[]).unwrap();
+
+    let tmp = TempTestDir::new("in_constraint_32");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let engine = Arc::new(RwLock::new(
+        StorageEngine::open(fs, EngineConfig::default()).unwrap(),
+    ));
+    let conn = SqliteConnection::open_in_memory().unwrap();
+    conn.register_aydb_module(Arc::clone(&engine)).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE t USING aydb(columns='{cols}'); INSERT INTO t VALUES({vals});"
+    ))
+    .unwrap();
+    let actual = conn.query_all(&query, &[]).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 1);
+}
+
+#[test]
+fn multi_engine_conn_ddl_slot_commits_both_engines() {
+    let tmp1 = TempTestDir::new("multi_eng_slot_1");
+    let tmp2 = TempTestDir::new("multi_eng_slot_2");
+    let e1 = Arc::new(RwLock::new(
+        StorageEngine::open(
+            Arc::new(OsFs::open(&tmp1.path, true).unwrap()),
+            EngineConfig::default(),
+        )
+        .unwrap(),
+    ));
+    let e2 = Arc::new(RwLock::new(
+        StorageEngine::open(
+            Arc::new(OsFs::open(&tmp2.path, true).unwrap()),
+            EngineConfig::default(),
+        )
+        .unwrap(),
+    ));
+    let conn_id = 77usize;
+    e1.write()
+        .unwrap()
+        .begin_transaction_for_conn(conn_id)
+        .unwrap();
+    e1.write()
+        .unwrap()
+        .put_row(1, b"k1", b"v1", &[], WriteDurability::SyncTransactional)
+        .unwrap();
+    e2.write()
+        .unwrap()
+        .begin_transaction_for_conn(conn_id)
+        .unwrap();
+    e2.write()
+        .unwrap()
+        .put_row(1, b"k2", b"v2", &[], WriteDurability::SyncTransactional)
+        .unwrap();
+
+    let slot = crate::vtab::ddl_slot::ConnDdlSlot::new();
+    assert!(slot.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e1),
+        conn_id,
+        durability: WriteDurability::SyncTransactional,
+    }));
+    assert!(slot.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e2),
+        conn_id,
+        durability: WriteDurability::SyncTransactional,
+    }));
+    assert_eq!(slot.commit_pending(), SQLITE_OK);
+    assert!(!e1.read().unwrap().in_active_transaction());
+    assert!(!e2.read().unwrap().in_active_transaction());
+    assert_eq!(
+        e1.write().unwrap().get_row(1, b"k1").unwrap(),
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(
+        e2.write().unwrap().get_row(1, b"k2").unwrap(),
+        Some(b"v2".to_vec())
+    );
+}
+
+#[test]
+fn secondary_index_mid_backfill_failure_rolls_back_and_keeps_table_consistent() {
+    let tmp = TempTestDir::new("sec_idx_mid_backfill_fail");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    {
+        let engine = Arc::new(RwLock::new(
+            StorageEngine::open(Arc::clone(&fs), EngineConfig::default()).unwrap(),
+        ));
+        let c1 = SqliteConnection::open_in_memory().unwrap();
+        c1.register_aydb_module(Arc::clone(&engine)).unwrap();
+        c1.execute_batch(
+            "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, a TEXT, b TEXT', indexes='a');",
+        )
+        .unwrap();
+        c1.execute_batch("BEGIN;").unwrap();
+        for i in 1..=30i64 {
+            c1.execute_batch(&format!(
+                "INSERT INTO t VALUES ({i}, 'a_{i:02}', 'b_{i:02}');"
+            ))
+            .unwrap();
+        }
+        c1.execute_batch("COMMIT;").unwrap();
+        engine.write().unwrap().checkpoint().unwrap();
+    }
+
+    // Force mid-backfill failure via tight transaction byte budget when switching indexes='a' -> 'b'.
+    {
+        let mut tight_cfg = EngineConfig::default();
+        tight_cfg.max_transaction_bytes = 256;
+        let engine = Arc::new(RwLock::new(
+            StorageEngine::open(Arc::clone(&fs), tight_cfg).unwrap(),
+        ));
+        let c2 = SqliteConnection::open_in_memory().unwrap();
+        c2.register_aydb_module(Arc::clone(&engine)).unwrap();
+        let res = c2.execute_batch(
+            "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, a TEXT, b TEXT', indexes='b');",
+        );
+        assert!(
+            res.is_err(),
+            "backfill exceeding tx budget must fail rather than partially committing"
+        );
+    }
+
+    let engine = Arc::new(RwLock::new(
+        StorageEngine::open(Arc::clone(&fs), EngineConfig::default()).unwrap(),
+    ));
+
+    // Because backfill was wrapped in a transaction, the prior `'a'` marker and entries survived intact.
+    assert!(
+        engine
+            .read()
+            .unwrap()
+            .secondary_index_marker_view(crate::engine::ReadView::Committed, 1)
+            .unwrap()
+            .is_some()
+    );
+    {
+        let c3 = SqliteConnection::open_in_memory().unwrap();
+        c3.register_aydb_module(Arc::clone(&engine)).unwrap();
+        c3.execute_batch(
+            "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, a TEXT, b TEXT', indexes='a');",
+        )
+        .unwrap();
+        assert_eq!(
+            c3.query_all("SELECT id FROM t WHERE a = 'a_15'", &[])
+                .unwrap(),
+            vec![vec![SqlValue::Integer(15)]]
+        );
+    }
+
+    // Simulate a crash after the old marker was cleared and some secondary index entries were lost:
+    // reconnecting with `indexes='a'` must detect the missing marker and rebuild every entry.
+    engine
+        .write()
+        .unwrap()
+        .remove_secondary_index_marker(1, WriteDurability::BufferedFast)
+        .unwrap();
+    {
+        let c4 = SqliteConnection::open_in_memory().unwrap();
+        c4.register_aydb_module(Arc::clone(&engine)).unwrap();
+        c4.execute_batch(
+            "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, a TEXT, b TEXT', indexes='a');",
+        )
+        .unwrap();
+        assert_eq!(
+            c4.query_all("SELECT id FROM t WHERE a = 'a_30'", &[])
+                .unwrap(),
+            vec![vec![SqlValue::Integer(30)]]
+        );
+    }
+}
+
+#[test]
+fn secondary_index_multi_conn_desync_falls_back_for_eq_and_cached_range_order_by() {
+    let tmp = TempTestDir::new("sec_idx_desync");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let engine = Arc::new(RwLock::new(
+        StorageEngine::open(fs, EngineConfig::default()).unwrap(),
+    ));
+
+    let c1 = SqliteConnection::open_in_memory().unwrap();
+    c1.register_aydb_module(Arc::clone(&engine)).unwrap();
+    c1.execute_batch(
+        "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, tag TEXT', indexes='tag');
+         INSERT INTO t VALUES (1, 'beta'), (2, 'alpha');",
+    )
+    .unwrap();
+
+    // Prepare BOTH equality and ordered-range statements on Conn 1 while secondary index is active
+    // so SQLite caches plans using `SecondaryEq` and `SecondaryRange (orderByConsumed=1)`.
+    let mut eq_stmt = c1.prepare("SELECT id FROM t WHERE tag = ?1").unwrap();
+    let mut range_stmt = c1
+        .prepare("SELECT id, tag FROM t WHERE tag >= 'alpha' ORDER BY tag")
+        .unwrap();
+    assert_eq!(
+        eq_stmt.query(&[SqlValue::Text("alpha".into())]).unwrap(),
+        vec![vec![SqlValue::Integer(2)]]
+    );
+    assert_eq!(
+        range_stmt.query(&[]).unwrap(),
+        vec![
+            vec![SqlValue::Integer(2), SqlValue::Text("alpha".into())],
+            vec![SqlValue::Integer(1), SqlValue::Text("beta".into())],
+        ]
+    );
+
+    // Conn 2 attaches without `indexes` (removing the secondary index marker & entries) and writes
+    // a new row without maintaining secondary index keys.
+    let c2 = SqliteConnection::open_in_memory().unwrap();
+    c2.register_aydb_module(Arc::clone(&engine)).unwrap();
+    c2.execute_batch(
+        "CREATE VIRTUAL TABLE t USING aydb(table_id=1, columns='id INTEGER PRIMARY KEY, tag TEXT');
+         INSERT INTO t VALUES (3, 'aaa_first'), (4, 'gamma');",
+    )
+    .unwrap();
+
+    // Both cached prepared statements AND fresh queries on Conn 1 must detect the stale marker
+    // and return complete, properly ordered results!
+    assert_eq!(
+        eq_stmt.query(&[SqlValue::Text("gamma".into())]).unwrap(),
+        vec![vec![SqlValue::Integer(4)]]
+    );
+    assert_eq!(
+        range_stmt.query(&[]).unwrap(),
+        vec![
+            vec![SqlValue::Integer(2), SqlValue::Text("alpha".into())],
+            vec![SqlValue::Integer(1), SqlValue::Text("beta".into())],
+            vec![SqlValue::Integer(4), SqlValue::Text("gamma".into())],
+        ]
+    );
+    assert_eq!(
+        c1.query_all("SELECT id FROM t WHERE tag = 'aaa_first'", &[])
+            .unwrap(),
+        vec![vec![SqlValue::Integer(3)]]
+    );
+}
+
+#[test]
+fn multi_engine_conn_ddl_slot_prepare_failure_rolls_back_first_engine() {
+    let tmp1 = TempTestDir::new("multi_eng_slot_prep_fail_1");
+    let tmp2 = TempTestDir::new("multi_eng_slot_prep_fail_2");
+    let e1 = Arc::new(RwLock::new(
+        StorageEngine::open(
+            Arc::new(OsFs::open(&tmp1.path, true).unwrap()),
+            EngineConfig::default(),
+        )
+        .unwrap(),
+    ));
+    let e2 = Arc::new(RwLock::new(
+        StorageEngine::open(
+            Arc::new(OsFs::open(&tmp2.path, true).unwrap()),
+            EngineConfig::default(),
+        )
+        .unwrap(),
+    ));
+    let conn_id = 88usize;
+    e1.write()
+        .unwrap()
+        .begin_transaction_for_conn(conn_id)
+        .unwrap();
+    e1.write()
+        .unwrap()
+        .put_row(1, b"k1", b"v1", &[], WriteDurability::SyncTransactional)
+        .unwrap();
+
+    // Poison `e2` via interrupted SyncInFlight rollback so Phase-1 prepare on `e2` fails!
+    {
+        let mut g2 = e2.write().unwrap();
+        g2.begin_transaction_for_conn(conn_id).unwrap();
+        g2.put_row(1, b"k2", b"v2", &[], WriteDurability::SyncTransactional)
+            .unwrap();
+        g2.write_unique_marker(1, b"m".to_vec(), WriteDurability::SyncTransactional)
+            .unwrap();
+        g2.prepare_commit_transaction(WriteDurability::SyncTransactional)
+            .unwrap();
+        let step = g2.begin_commit_for_conn(conn_id).unwrap();
+        assert!(matches!(step, crate::engine::CommitStep::AwaitingSync(_)));
+        g2.rollback_transaction().unwrap();
+        assert!(g2.is_poisoned());
+    }
+
+    let slot = crate::vtab::ddl_slot::ConnDdlSlot::new();
+    assert!(slot.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e1),
+        conn_id,
+        durability: WriteDurability::SyncTransactional,
+    }));
+    assert!(slot.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e2),
+        conn_id,
+        durability: WriteDurability::SyncTransactional,
+    }));
+    assert_ne!(
+        slot.commit_pending(),
+        SQLITE_OK,
+        "poisoned second engine must fail Phase-1 prepare before first engine commits"
+    );
+    assert!(
+        !e1.read().unwrap().in_active_transaction(),
+        "first engine must be rolled back when second engine fails Phase-1 prepare"
+    );
+    assert_eq!(
+        e1.write().unwrap().get_row(1, b"k1").unwrap(),
+        None,
+        "first engine must NOT have committed its row when second engine failed prepare"
+    );
+}
+
+#[test]
+fn multi_engine_conn_ddl_slot_poisoned_lock_still_rolls_back_other_engine_and_scopes_by_engine() {
+    let tmp1 = TempTestDir::new("multi_eng_slot_lock_poison_1");
+    let tmp2 = TempTestDir::new("multi_eng_slot_lock_poison_2");
+    let e1 = Arc::new(RwLock::new(
+        StorageEngine::open(
+            Arc::new(OsFs::open(&tmp1.path, true).unwrap()),
+            EngineConfig::default(),
+        )
+        .unwrap(),
+    ));
+    let e2 = Arc::new(RwLock::new(
+        StorageEngine::open(
+            Arc::new(OsFs::open(&tmp2.path, true).unwrap()),
+            EngineConfig::default(),
+        )
+        .unwrap(),
+    ));
+    let conn_id = 99usize;
+
+    // 1. Verify `disarm_tx_commit_for_engine` and `clear_explicit_tx_for_engine` only affect the
+    //    targeted engine and never clobber a peer engine's hooks or renamed handle.
+    let slot_iso = crate::vtab::ddl_slot::ConnDdlSlot::new();
+    let name1 = Arc::new(std::sync::Mutex::new("t_e1".to_string()));
+    let name2 = Arc::new(std::sync::Mutex::new("t_e2".to_string()));
+    assert!(slot_iso.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e1),
+        conn_id,
+        durability: WriteDurability::BufferedFast,
+    }));
+    assert!(slot_iso.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e2),
+        conn_id,
+        durability: WriteDurability::BufferedFast,
+    }));
+    assert!(
+        slot_iso.record_in_tx_rename(crate::vtab::ddl_slot::InTxRename {
+            engine: Arc::clone(&e1),
+            conn_id,
+            table_id: 1,
+            db_name: "main".to_string(),
+            old_name: "t_e1".to_string(),
+            new_name: "t_e1_new".to_string(),
+            table_name: Arc::clone(&name1),
+            durability: WriteDurability::BufferedFast,
+        })
+    );
+    assert!(
+        slot_iso.record_in_tx_rename(crate::vtab::ddl_slot::InTxRename {
+            engine: Arc::clone(&e2),
+            conn_id,
+            table_id: 1,
+            db_name: "main".to_string(),
+            old_name: "t_e2".to_string(),
+            new_name: "t_e2_new".to_string(),
+            table_name: Arc::clone(&name2),
+            durability: WriteDurability::BufferedFast,
+        })
+    );
+
+    // Clearing engine 1 must leave engine 2's armed hook intact so `e2` still commits.
+    e2.write()
+        .unwrap()
+        .begin_transaction_for_conn(conn_id)
+        .unwrap();
+    e2.write()
+        .unwrap()
+        .put_row(1, b"keep_e2", b"ok", &[], WriteDurability::BufferedFast)
+        .unwrap();
+    slot_iso.disarm_tx_commit_for_engine(&e1);
+    slot_iso.clear_explicit_tx_for_engine(&e1);
+    assert_eq!(slot_iso.commit_pending(), SQLITE_OK);
+    assert_eq!(
+        e2.write().unwrap().get_row(1, b"keep_e2").unwrap(),
+        Some(b"ok".to_vec())
+    );
+    assert_eq!(*name2.lock().unwrap(), "t_e2");
+
+    // 2. Poison `e1`'s RwLock while `e2` has an uncommitted tx armed on the same `ConnDdlSlot`:
+    //    `commit_pending()` must fail AND roll back healthy `e2` without getting stuck on `e1`.
+    e2.write()
+        .unwrap()
+        .begin_transaction_for_conn(conn_id)
+        .unwrap();
+    e2.write()
+        .unwrap()
+        .put_row(1, b"rollback_e2", b"no", &[], WriteDurability::BufferedFast)
+        .unwrap();
+    let e1_poison = Arc::clone(&e1);
+    let _ = std::thread::spawn(move || {
+        let _guard = e1_poison.write().unwrap();
+        panic!("intentional rwlock poison");
+    })
+    .join();
+    assert!(e1.write().is_err());
+
+    let slot = crate::vtab::ddl_slot::ConnDdlSlot::new();
+    assert!(slot.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e1),
+        conn_id,
+        durability: WriteDurability::BufferedFast,
+    }));
+    assert!(slot.arm_tx_commit(crate::vtab::ddl_slot::TxCommitHook {
+        engine: Arc::clone(&e2),
+        conn_id,
+        durability: WriteDurability::BufferedFast,
+    }));
+    assert_ne!(slot.commit_pending(), SQLITE_OK);
+    assert!(!e2.read().unwrap().in_active_transaction());
+    assert_eq!(
+        e2.write().unwrap().get_row(1, b"rollback_e2").unwrap(),
+        None
+    );
 }

@@ -1665,7 +1665,7 @@ fn commit_at_zero_depth_preserves_state_and_one_depth_rolls_back_on_poison() {
     let mut engine = StorageEngine::open(fs, EngineConfig::default()).unwrap();
     let plan = engine.plan_vtab_registration("t", None).unwrap();
     let (tid, _) = engine
-        .register_vtab_plan(plan, WriteDurability::BufferedFast, None)
+        .register_vtab_plan(plan, WriteDurability::BufferedFast, None, None)
         .unwrap();
     engine.register_capped_table(tid, 64 * 1024).unwrap();
     engine
@@ -1972,4 +1972,236 @@ fn write_scope_internal_bypass_preserves_prepare_while_normal_invalidates() {
         assert!(core.synced_vtabs().is_empty());
     }
     engine.rollback_transaction_for_conn(1).unwrap();
+}
+
+#[test]
+fn restore_statement_payload_never_rewinds_next_lsn_below_checkpoint() {
+    let tmp = TempTestDir::new("lsn_no_rewind");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let mut engine = StorageEngine::open(fs, EngineConfig::default()).unwrap();
+    for i in 0..10u32 {
+        engine
+            .put_row(
+                1,
+                format!("k{i}").as_bytes(),
+                b"v",
+                &[],
+                WriteDurability::BufferedFast,
+            )
+            .unwrap();
+    }
+    engine.flush_memtable().unwrap();
+    let min_allowed_lsn = engine.meta_mgr().state().checkpoint_lsn.saturating_add(1);
+    assert!(min_allowed_lsn > 1);
+
+    engine.begin_transaction();
+    engine.savepoint(1);
+    // Simulate a snapshot captured before a checkpoint advanced `checkpoint_lsn`.
+    if let Some(tx) = engine.tx_state.active_tx_mut() {
+        if let Some(marker) = tx.savepoint_payloads.last_mut() {
+            if let crate::engine::tx::SavepointMeta::Full(snap) = &mut marker.meta {
+                snap.next_lsn = 1;
+            }
+        }
+    }
+    engine.rollback_to_savepoint(1).unwrap();
+    assert!(
+        engine.next_lsn >= min_allowed_lsn,
+        "next_lsn {} rewound below checkpoint_lsn + 1 ({min_allowed_lsn})",
+        engine.next_lsn
+    );
+    engine.rollback_transaction().unwrap();
+}
+
+#[test]
+fn single_chunk_batch_exceeding_empty_wal_ring_grows_wal() {
+    let tmp = TempTestDir::new("wal_single_chunk_grow");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let mut cfg = EngineConfig::default();
+    cfg.sync_wal_size_bytes = 2 * 4096;
+    cfg.buf_wal_size_bytes = 2 * 4096;
+    cfg.inline_threshold_bytes = 64 * 1024;
+    let mut engine = StorageEngine::open(Arc::clone(&fs), cfg.clone()).unwrap();
+
+    let payload = vec![b'z'; 16 * 1024];
+    engine
+        .put_row(1, b"big_inline", &payload, &[], GROUP_SYNC)
+        .unwrap();
+    drop(engine);
+
+    let mut reopened = StorageEngine::open(fs, cfg).unwrap();
+    assert_eq!(reopened.get_row(1, b"big_inline").unwrap(), Some(payload));
+}
+
+#[test]
+fn unique_marker_modified_tx_cannot_group_commit() {
+    let tmp = TempTestDir::new("unique_marker_no_group");
+    let mut engine = open_group_engine(&tmp);
+    engine.begin_transaction_for_conn(1).unwrap();
+    engine.put_row(1, b"k", b"v", &[], GROUP_SYNC).unwrap();
+    engine
+        .tx_state
+        .active_tx_mut()
+        .unwrap()
+        .unique_marker_modified = true;
+    engine.prepare_commit_transaction(GROUP_SYNC).unwrap();
+    let step = engine.begin_commit_for_conn(1).unwrap();
+    assert!(
+        matches!(step, CommitStep::AwaitingSync(_)),
+        "tx that modified a UNIQUE marker must not take HandOffGroup"
+    );
+    if let CommitStep::AwaitingSync(file) = step {
+        engine.finish_commit_for_conn(file.sync_barrier()).unwrap();
+    }
+}
+
+#[test]
+fn native_savepoint_requires_exact_id_and_rejects_reserved_ids() {
+    let tmp = TempTestDir::new("native_sp_strict");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let mut engine = StorageEngine::open(fs, EngineConfig::default()).unwrap();
+
+    engine.begin_transaction();
+    engine
+        .put_row(1, b"pre", b"keep", &[], WriteDurability::BufferedFast)
+        .unwrap();
+    // Reserved internal savepoint IDs must be rejected on native API.
+    engine.savepoint(crate::engine::STATEMENT_SAVEPOINT);
+    engine.savepoint(crate::engine::STATEMENT_SAVEPOINT + 1);
+    assert_eq!(
+        engine
+            .rollback_to_savepoint(crate::engine::STATEMENT_SAVEPOINT)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    engine.savepoint(1);
+    engine
+        .put_row(1, b"in_sp", b"drop", &[], WriteDurability::BufferedFast)
+        .unwrap();
+    // Unknown lower ID must error without rolling back `pre`.
+    assert_eq!(
+        engine.rollback_to_savepoint(0).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        engine.release_savepoint(0).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(engine.get_row(1, b"pre").unwrap(), Some(b"keep".to_vec()));
+    engine.rollback_to_savepoint(1).unwrap();
+    assert_eq!(engine.get_row(1, b"pre").unwrap(), Some(b"keep".to_vec()));
+    assert_eq!(engine.get_row(1, b"in_sp").unwrap(), None);
+    engine.commit_transaction().unwrap();
+}
+
+#[test]
+fn sync_in_flight_blocks_mutations_defers_flush_and_rejects_foreign_rollback() {
+    let tmp = TempTestDir::new("sync_in_flight_guards");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let mut engine = StorageEngine::open(Arc::clone(&fs), EngineConfig::default()).unwrap();
+
+    engine
+        .put_row(1, b"seed", b"v0", &[], WriteDurability::SyncTransactional)
+        .unwrap();
+
+    engine.begin_transaction_for_conn(1).unwrap();
+    engine
+        .put_row(
+            1,
+            b"inflight_k",
+            b"inflight_v",
+            &[],
+            WriteDurability::SyncTransactional,
+        )
+        .unwrap();
+    // Force `AwaitingSync` (SyncInFlight) instead of group handoff.
+    engine
+        .tx_state
+        .active_tx_mut()
+        .unwrap()
+        .unique_marker_modified = true;
+    engine
+        .prepare_commit_transaction(WriteDurability::SyncTransactional)
+        .unwrap();
+    let step = engine.begin_commit_for_conn(1).unwrap();
+    let sync_file = match step {
+        CommitStep::AwaitingSync(f) => f,
+        _ => panic!("expected CommitStep::AwaitingSync"),
+    };
+    assert!(engine.tx_state.is_sync_in_flight());
+
+    // Direct mutations must be rejected (never silently autocommitted behind the in-flight tx).
+    assert_eq!(
+        engine
+            .put_row(1, b"rogue", b"bad", &[], WriteDurability::BufferedFast)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Other
+    );
+    assert_eq!(
+        engine
+            .delete_row(1, b"seed", WriteDurability::BufferedFast)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Other
+    );
+    assert_eq!(
+        engine.drop_table(1, None).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert_eq!(
+        engine.register_capped_table(2, 4096).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+
+    // Flush and compaction must defer while `SyncInFlight` so `checkpoint_lsn` never advances
+    // ahead of the un-published in-flight commit.
+    let cp_before = engine.meta_mgr().state().checkpoint_lsn;
+    engine.flush_memtable().unwrap();
+    assert_eq!(engine.meta_mgr().state().checkpoint_lsn, cp_before);
+    assert!(engine.tx_state.any_tx().unwrap().deferred_flush);
+
+    // A foreign connection calling rollback/commit/savepoint must get `WouldBlock` without
+    // poisoning the engine or aborting conn 1's commit.
+    assert_eq!(
+        engine.rollback_transaction_for_conn(2).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!engine.is_poisoned());
+    assert!(engine.tx_state.is_sync_in_flight());
+    match engine.begin_commit_for_conn(2) {
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+        Ok(_) => panic!("foreign begin_commit during SyncInFlight must return WouldBlock"),
+    }
+    assert_eq!(
+        engine.release_savepoint_for_conn(2, 1).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Owner re-entering commit/savepoint during `SyncInFlight` must error with `Other` (`InvalidPhase`).
+    match engine.begin_commit_for_conn(1) {
+        Err(e) => assert_eq!(e.kind(), io::ErrorKind::Other),
+        Ok(_) => panic!("owner begin_commit during SyncInFlight must return InvalidPhase"),
+    }
+    assert_eq!(
+        engine.release_savepoint_for_conn(1, 1).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+
+    // Completing the sync barrier publishes the commit cleanly and drains deferred flush.
+    let sync_res = sync_file.sync_barrier();
+    drop(sync_file);
+    engine.finish_commit_for_conn(sync_res).unwrap();
+    assert!(!engine.is_poisoned());
+    assert!(!engine.tx_state.is_in_tx());
+    drop(engine);
+
+    let mut reopened = StorageEngine::open(fs, EngineConfig::default()).unwrap();
+    assert_eq!(reopened.get_row(1, b"seed").unwrap(), Some(b"v0".to_vec()));
+    assert_eq!(
+        reopened.get_row(1, b"inflight_k").unwrap(),
+        Some(b"inflight_v".to_vec())
+    );
+    assert_eq!(reopened.get_row(1, b"rogue").unwrap(), None);
 }
