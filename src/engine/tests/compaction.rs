@@ -1323,10 +1323,16 @@ fn compaction_install_ignores_dead_bytes_of_commits_waiting_for_their_group_flus
 
     flush_group(&mut e, &ticket);
     e.flush_memtable().unwrap();
+    assert_eq!(e.meta_mgr().state().std_blob_segments.len(), 1);
+    // Retained for one generation while the standby slot references the old segment.
+    assert_eq!(blobs(&fs), 2);
+    e.put_row(1, b"adv", b"1", &[], WriteDurability::BufferedFast)
+        .unwrap();
+    e.flush_memtable().unwrap();
     assert_eq!(
         blobs(&fs),
         1,
-        "the segment is reclaimed once the commit is durable"
+        "the segment is reclaimed once the commit is durable and standby rotates"
     );
     assert_eq!(e.get_row(1, b"r1").unwrap(), Some(b"new-inline".to_vec()));
 }

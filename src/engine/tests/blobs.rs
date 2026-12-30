@@ -1662,6 +1662,15 @@ fn relocate_fragmented_std_blobs_preserves_data_generation_and_does_not_recurse(
 
     engine.flush_memtable().unwrap();
     assert!(!engine.has_fragmented_std_blobs(0.5));
+    // Retained for one generation while the standby slot references `fragmented_file`.
+    assert!(
+        fs.list_files().unwrap().contains(&fragmented_file),
+        "standby-referenced {fragmented_file} must survive one generation"
+    );
+    engine
+        .put_row(1, b"adv", b"1", &[], WriteDurability::BufferedFast)
+        .unwrap();
+    engine.flush_memtable().unwrap();
     let std_files: Vec<String> = fs
         .list_files()
         .unwrap()
@@ -1776,6 +1785,15 @@ fn chunked_std_blob_relocation_steps_interleave_and_reclaim_segments() {
     engine.finish_std_blob_relocation(relocated).unwrap();
     assert!(!engine.has_fragmented_std_blobs(0.5));
 
+    // Retained for one generation while the standby slot references `fragmented_file`.
+    assert!(
+        fs.list_files().unwrap().contains(&fragmented_file),
+        "standby-referenced {fragmented_file} must survive one generation"
+    );
+    engine
+        .put_row(1, b"adv", b"1", &[], WriteDurability::BufferedFast)
+        .unwrap();
+    engine.flush_memtable().unwrap();
     let std_files: Vec<String> = fs
         .list_files()
         .unwrap()

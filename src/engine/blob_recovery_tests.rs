@@ -108,8 +108,8 @@ impl FsHooks for VolatileEntryHooks {
     fn remove_file_unsynced(
         &self,
         name: &str,
-        default: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<()> {
+        default: &mut dyn FnMut() -> io::Result<bool>,
+    ) -> io::Result<bool> {
         self.volatile.lock().unwrap().remove(name);
         default()
     }
@@ -158,6 +158,7 @@ fn failed_create_then_retry_keeps_acknowledged_row(fail_prefix: &'static str, ta
     drop(engine);
 
     lose_volatile_entries(&fs);
+    drop(fs);
     let mut reopened = StorageEngine::open(open_fs(&tmp.path, fail_prefix), config).unwrap();
     assert_eq!(reopened.get_row(table, b"acked").unwrap(), Some(value));
     assert_eq!(reopened.get_row(table, b"lost").unwrap(), None);
@@ -319,8 +320,8 @@ impl FsHooks for FlakyHooks {
     fn remove_file_unsynced(
         &self,
         name: &str,
-        default: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<()> {
+        default: &mut dyn FnMut() -> io::Result<bool>,
+    ) -> io::Result<bool> {
         if name.starts_with("idx_") && self.ctl.fail_idx_remove.load(Ordering::SeqCst) {
             return Err(io::Error::other("injected idx remove failure"));
         }
@@ -452,6 +453,14 @@ fn reopen_accounts_interior_aborted_blob_gap_and_reclaims_segment() {
     reopened.flush_memtable().unwrap();
     reopened.checkpoint().unwrap();
 
+    // Standby slot still references `seg1` for one generation; advancing one more generation
+    // overwrites the standby slot and unlinks `seg1`.
+    assert!(
+        seg1_path.exists(),
+        "segment referenced by standby slot must be retained for one generation"
+    );
+    reopened.put_row(1, b"adv", b"1", &[], sync).unwrap();
+    reopened.flush_memtable().unwrap();
     assert!(
         !seg1_path.exists(),
         "segment with interior aborted gap was never reclaimed after deleting live rows"
@@ -485,11 +494,7 @@ fn blob_rollover_during_uncommitted_tx_does_not_leak_segment_after_rollback_and_
     }
 
     let seg1_path = tmp.path.join(format_std_blob_file_name(seg1));
-    let reopened = open_plain(&tmp.path, &config);
-    assert!(
-        !seg1_path.exists(),
-        "uncommitted rolled-over blob segment leaked on disk across rollback + crash"
-    );
+    let mut reopened = open_plain(&tmp.path, &config);
     assert!(
         !reopened
             .meta_mgr()
@@ -498,6 +503,15 @@ fn blob_rollover_during_uncommitted_tx_does_not_leak_segment_after_rollback_and_
             .iter()
             .any(|m| m.seq_id == seg1),
         "reclaimed uncommitted segment must not remain in boot_meta catalog"
+    );
+    // `seg1` was recorded in the pre-crash standby slot on rollover; it stays on disk for one
+    // generation until the next commit overwrites that standby slot.
+    assert!(seg1_path.exists());
+    reopened.put_row(1, b"adv", b"1", &[], fast).unwrap();
+    reopened.flush_memtable().unwrap();
+    assert!(
+        !seg1_path.exists(),
+        "uncommitted rolled-over blob segment leaked on disk across rollback + crash"
     );
 }
 

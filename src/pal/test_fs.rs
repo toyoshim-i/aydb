@@ -61,7 +61,7 @@ impl<FS: PlatformFs> PlatformFs for Arc<FS> {
         (**self).remove_file(rel_name)
     }
 
-    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<()> {
+    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<bool> {
         (**self).remove_file_unsynced(rel_name)
     }
 
@@ -112,8 +112,8 @@ pub(crate) trait FsHooks: Send + Sync + 'static {
     fn remove_file_unsynced(
         &self,
         _rel_name: &str,
-        default: &mut dyn FnMut() -> io::Result<()>,
-    ) -> io::Result<()> {
+        default: &mut dyn FnMut() -> io::Result<bool>,
+    ) -> io::Result<bool> {
         default()
     }
 
@@ -310,7 +310,7 @@ impl<FS: PlatformFs, H: FsHooks> PlatformFs for HookedFs<FS, H> {
         self.hooks.remove_file(rel_name, &mut f)
     }
 
-    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<()> {
+    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<bool> {
         let mut f = || self.inner.remove_file_unsynced(rel_name);
         self.hooks.remove_file_unsynced(rel_name, &mut f)
     }

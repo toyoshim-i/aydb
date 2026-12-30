@@ -559,6 +559,8 @@ enum SlotPayload {
 
 struct ParsedSlotEnvelope {
     generation: u64,
+    sync_wal_epoch: u64,
+    buf_wal_epoch: u64,
     payload: SlotPayload,
 }
 
@@ -605,9 +607,16 @@ pub struct BootMetaManager<F: PlatformFs> {
     active_slot: SlotIndex,
     state: BootMetaState,
     standby_manifest_id: Option<u64>,
+    standby_referenced_files: BTreeSet<String>,
+    /// True after opening a healthy primary slot whose standby slot uses `SlotPayload::External`
+    /// (we deliberately avoid reading the standby external manifest on open, so its referenced
+    /// segments are unknown until the next `commit_update` overwrites that standby slot).
+    standby_refs_unknown: bool,
+    regressed_from_epochs: Option<(u64, u64)>,
     uncertain_write: Option<String>,
     needs_preallocate: bool,
     needs_initial_sync: bool,
+    needs_delete_sync_dir: bool,
 }
 
 impl<F: PlatformFs> BootMetaManager<F> {
@@ -664,9 +673,13 @@ impl<F: PlatformFs> BootMetaManager<F> {
             active_slot: SlotIndex::SlotB,
             state: BootMetaState::default(),
             standby_manifest_id: None,
+            standby_referenced_files: BTreeSet::new(),
+            standby_refs_unknown: false,
+            regressed_from_epochs: None,
             uncertain_write: None,
             needs_preallocate: false,
             needs_initial_sync: false,
+            needs_delete_sync_dir: false,
         };
         mgr.write_current_state_to_slot(SlotIndex::SlotA)?;
         mgr.active_slot = SlotIndex::SlotA;
@@ -728,7 +741,14 @@ impl<F: PlatformFs> BootMetaManager<F> {
         let env_a = Self::classify_slot_result(Self::parse_slot_envelope(slot_a_raw))?;
         let env_b = Self::classify_slot_result(Self::parse_slot_envelope(slot_b_raw))?;
 
-        let (winning_slot, winning_state, standby_manifest_id) = match (env_a, env_b) {
+        let (
+            winning_slot,
+            winning_state,
+            standby_manifest_id,
+            standby_referenced_files,
+            standby_refs_unknown,
+            regressed_from_epochs,
+        ) = match (env_a, env_b) {
             (Ok(ea), Ok(eb)) => {
                 // Case 1: Both 4 KB envelopes are valid; select the higher generation and only
                 // fall back to the standby external manifest if the primary manifest is corrupt.
@@ -738,13 +758,38 @@ impl<F: PlatformFs> BootMetaManager<F> {
                     } else {
                         (SlotIndex::SlotA, ea, SlotIndex::SlotB, eb)
                     };
+                let primary_epochs = (primary_env.sync_wal_epoch, primary_env.buf_wal_epoch);
                 let standby_mf = standby_env.external_manifest_seq_id();
+                let (standby_refs, refs_unknown) = match &standby_env.payload {
+                    SlotPayload::Inline(st) => (st.referenced_file_names(), false),
+                    // Avoid reading a standby external manifest when the primary slot is healthy;
+                    // defer segment/manifest deletion until the first `commit_update` rotates the
+                    // standby slot so a fallback never encounters unlinked segments.
+                    SlotPayload::External { mf_seq_id, .. } => (
+                        BTreeSet::from([format_manifest_file_name(*mf_seq_id)]),
+                        true,
+                    ),
+                };
                 match Self::materialize_slot(&fs, primary_env) {
-                    Ok(state) => (primary_slot, state, standby_mf),
+                    Ok(state) => (
+                        primary_slot,
+                        state,
+                        standby_mf,
+                        standby_refs,
+                        refs_unknown,
+                        None,
+                    ),
                     Err(SlotLoadError::Corrupt(err_primary)) => {
                         match Self::classify_slot_result(Self::materialize_slot(&fs, standby_env))?
                         {
-                            Ok(state) => (standby_slot, state, None),
+                            Ok(state) => (
+                                standby_slot,
+                                state,
+                                None,
+                                BTreeSet::new(),
+                                false,
+                                Some(primary_epochs),
+                            ),
                             Err(err_standby) => {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -755,13 +800,22 @@ impl<F: PlatformFs> BootMetaManager<F> {
                             }
                         }
                     }
-                    Err(SlotLoadError::Incompatible(e) | SlotLoadError::Io(e)) => return Err(e),
+                    Err(SlotLoadError::Incompatible(e) | SlotLoadError::Io(e)) => {
+                        return Err(e);
+                    }
                 }
             }
             (Ok(ea), Err(_)) => {
                 // Case 2a: Slot A valid, Slot B torn/uninitialized.
                 match Self::classify_slot_result(Self::materialize_slot(&fs, ea))? {
-                    Ok(state_a) => (SlotIndex::SlotA, state_a, None),
+                    Ok(state_a) => (
+                        SlotIndex::SlotA,
+                        state_a,
+                        None,
+                        BTreeSet::new(),
+                        false,
+                        None,
+                    ),
                     Err(err_a) => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -775,7 +829,14 @@ impl<F: PlatformFs> BootMetaManager<F> {
             (Err(_), Ok(eb)) => {
                 // Case 2b: Slot B valid, Slot A torn/uninitialized.
                 match Self::classify_slot_result(Self::materialize_slot(&fs, eb))? {
-                    Ok(state_b) => (SlotIndex::SlotB, state_b, None),
+                    Ok(state_b) => (
+                        SlotIndex::SlotB,
+                        state_b,
+                        None,
+                        BTreeSet::new(),
+                        false,
+                        None,
+                    ),
                     Err(err_b) => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -803,9 +864,13 @@ impl<F: PlatformFs> BootMetaManager<F> {
             active_slot: winning_slot,
             state: winning_state,
             standby_manifest_id,
+            standby_referenced_files,
+            standby_refs_unknown,
+            regressed_from_epochs,
             uncertain_write: None,
             needs_preallocate: file_len < BOOT_META_FILE_SIZE,
             needs_initial_sync: true,
+            needs_delete_sync_dir: false,
         })
     }
 
@@ -891,6 +956,12 @@ impl<F: PlatformFs> BootMetaManager<F> {
         self.active_slot
     }
 
+    /// Returns `(primary_sync_epoch, primary_buf_epoch)` when recovery fell back from a
+    /// newer-generation 4 KB slot envelope whose external manifest was corrupt or missing.
+    pub(crate) fn regressed_from_epochs(&self) -> Option<(u64, u64)> {
+        self.regressed_from_epochs
+    }
+
     /// True after a slot write or flush failed with an unknown on-disk outcome.
     pub fn is_poisoned(&self) -> bool {
         self.uncertain_write.is_some()
@@ -915,8 +986,12 @@ impl<F: PlatformFs> BootMetaManager<F> {
         M: FnOnce(&mut BootMetaState),
     {
         self.ensure_durable()?;
+        // Drain previously queued deletions before snapshotting `next_state` so resolved entries
+        // are not re-persisted into the catalog manifest.
+        self.try_process_pending_deletes();
         let mut next_state = self.state.clone();
         let prev_manifest_id = next_state.active_manifest_seq_id;
+        let prev_referenced = self.state.referenced_file_names();
 
         mutate(&mut next_state);
         next_state.generation = self
@@ -972,6 +1047,9 @@ impl<F: PlatformFs> BootMetaManager<F> {
         self.active_slot = target_slot;
         self.state = next_state;
         self.standby_manifest_id = prev_manifest_id;
+        self.standby_referenced_files = prev_referenced;
+        self.standby_refs_unknown = false;
+        self.regressed_from_epochs = None;
 
         // Best-effort deletion pass over pending_delete_files.
         self.try_process_pending_deletes();
@@ -982,7 +1060,7 @@ impl<F: PlatformFs> BootMetaManager<F> {
     /// Any file that fails deletion (e.g., due to `ERROR_SHARING_VIOLATION` from antivirus
     /// scanning or an open handle) remains in `pending_delete_files` for future retry.
     pub fn try_process_pending_deletes(&mut self) {
-        if self.is_poisoned() || self.needs_initial_sync {
+        if self.is_poisoned() || self.needs_initial_sync || self.standby_refs_unknown {
             return;
         }
         let referenced = self.state.referenced_file_names();
@@ -990,21 +1068,36 @@ impl<F: PlatformFs> BootMetaManager<F> {
         let mut remaining = Vec::new();
         let mut unlinked = Vec::new();
         for file_name in self.state.pending_delete_files.drain(..) {
-            if !is_managed_segment_or_manifest(&file_name)
-                || referenced.contains(&file_name)
-                || standby_mf.as_deref() == Some(file_name.as_str())
-            {
+            if !is_managed_segment_or_manifest(&file_name) || referenced.contains(&file_name) {
                 continue;
             }
-            if self.fs.remove_file_unsynced(&file_name).is_ok() {
-                unlinked.push(file_name);
-            } else {
+            // Retain files still referenced by the standby slot for one generation so a fallback
+            // to the standby slot never encounters unlinked segments or manifests.
+            if self.standby_referenced_files.contains(&file_name)
+                || standby_mf.as_deref() == Some(file_name.as_str())
+            {
                 remaining.push(file_name);
+                continue;
+            }
+            match self.fs.remove_file_unsynced(&file_name) {
+                Ok(true) => unlinked.push(file_name),
+                Ok(false) => {
+                    // Only wait on `sync_dir` if a previous unlink failed to flush the directory.
+                    if self.needs_delete_sync_dir {
+                        unlinked.push(file_name);
+                    }
+                }
+                Err(_) => remaining.push(file_name),
             }
         }
-        if !unlinked.is_empty() && self.fs.sync_dir().is_err() {
-            // A crash can restore these names until the directory flush succeeds.
-            remaining.append(&mut unlinked);
+        if !unlinked.is_empty() {
+            if self.fs.sync_dir().is_err() {
+                // A crash can restore these names until the directory flush succeeds.
+                self.needs_delete_sync_dir = true;
+                remaining.append(&mut unlinked);
+            } else {
+                self.needs_delete_sync_dir = false;
+            }
         }
         self.state.pending_delete_files = remaining;
     }
@@ -1249,6 +1342,8 @@ impl<F: PlatformFs> BootMetaManager<F> {
                 .map_err(SlotLoadError::Incompatible)?;
             Ok(ParsedSlotEnvelope {
                 generation,
+                sync_wal_epoch,
+                buf_wal_epoch,
                 payload: SlotPayload::Inline(state),
             })
         } else {
@@ -1278,6 +1373,8 @@ impl<F: PlatformFs> BootMetaManager<F> {
 
             Ok(ParsedSlotEnvelope {
                 generation,
+                sync_wal_epoch,
+                buf_wal_epoch,
                 payload: SlotPayload::External {
                     base_state: state,
                     mf_seq_id,
@@ -1407,6 +1504,7 @@ impl<F: PlatformFs> BootMetaManager<F> {
         standby_manifest_id: Option<u64>,
     ) -> io::Result<()> {
         let mut referenced = self.state.referenced_file_names();
+        referenced.extend(self.standby_referenced_files.iter().cloned());
         if let Some(standby_mf) = standby_manifest_id {
             referenced.insert(format_manifest_file_name(standby_mf));
         }

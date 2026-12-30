@@ -504,9 +504,19 @@ fn ring_full_commit_still_reclaims_the_overwritten_blob_segment_at_a_later_check
             // from the catalog right after the commit, but its file lingers until the WAL is
             // rotated again, because a logged batch may still point into it ...
             assert_eq!(blob_file_count(&fs), 2, "{durability:?} capped={capped}");
-            // ... but by the next flush, which persists the dead bytes and unlinks the segment.
+            // ... by the next flush it leaves the active catalog. For `capped = true` the commit
+            // itself already dropped the segment from the catalog so this flush rotates the
+            // standby slot past it and unlinks it; for `capped = false` it stays one generation
+            // longer until the following flush overwrites the standby slot.
             e.flush_memtable().unwrap();
-            assert_eq!(blob_file_count(&fs), 1, "{durability:?} capped={capped}");
+            if capped {
+                assert_eq!(blob_file_count(&fs), 1, "{durability:?} capped={capped}");
+            } else {
+                assert_eq!(blob_file_count(&fs), 2, "{durability:?} capped={capped}");
+                e.put_row(2, b"adv", b"1", &[], durability).unwrap();
+                e.flush_memtable().unwrap();
+                assert_eq!(blob_file_count(&fs), 1, "{durability:?} capped={capped}");
+            }
             assert_eq!(
                 e.get_row(1, b"r1").unwrap(),
                 Some(b"new-inline".to_vec()),

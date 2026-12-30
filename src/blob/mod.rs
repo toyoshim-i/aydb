@@ -157,6 +157,12 @@ impl<F: PlatformFile> BlobSegmentWriter<F> {
                 "blob segment offset exceeds u32::MAX bytes",
             )
         })?;
+        if offset_u32.checked_add(total_len_u32).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "blob segment end offset exceeds u32::MAX bytes",
+            ));
+        }
 
         if !self.write_buf.is_empty()
             && self.write_buf.len().saturating_add(total_len) > BLOB_WRITE_BUFFER_CAPACITY

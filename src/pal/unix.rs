@@ -29,6 +29,9 @@ const POSIX_FADV_SEQUENTIAL: c_int = 2;
 #[cfg(target_os = "linux")]
 const POSIX_FADV_NOREUSE: c_int = 5;
 
+#[cfg(target_os = "linux")]
+const LINUX_EIO: i32 = 5;
+
 unsafe extern "C" {
     fn flock(fd: c_int, operation: c_int) -> c_int;
     #[cfg(target_os = "macos")]
@@ -38,9 +41,9 @@ unsafe extern "C" {
     #[cfg(target_os = "linux")]
     #[cfg_attr(
         all(target_pointer_width = "32", target_env = "gnu"),
-        link_name = "posix_fallocate64"
+        link_name = "fallocate64"
     )]
-    fn posix_fallocate(fd: c_int, offset: i64, len: i64) -> c_int;
+    fn fallocate(fd: c_int, mode: c_int, offset: i64, len: i64) -> c_int;
     #[cfg(target_os = "linux")]
     #[cfg_attr(
         all(target_pointer_width = "32", target_env = "gnu"),
@@ -534,8 +537,21 @@ impl PlatformFile for UnixPlatformFile {
                         (i64::try_from(current_len), i64::try_from(extend_len))
                     {
                         self.with_file(|f| {
+                            // Use Linux `fallocate(2)` directly rather than glibc's
+                            // `posix_fallocate`, which emulates unsupported filesystems via
+                            // non-atomic userspace `pread` + 1-byte `pwrite('\0')`.
                             fallocate_or_fallback(
-                                || unsafe { posix_fallocate(f.as_raw_fd(), off_i64, len_i64) },
+                                || {
+                                    let rc =
+                                        unsafe { fallocate(f.as_raw_fd(), 0, off_i64, len_i64) };
+                                    if rc == 0 {
+                                        0
+                                    } else {
+                                        io::Error::last_os_error()
+                                            .raw_os_error()
+                                            .unwrap_or(LINUX_EIO)
+                                    }
+                                },
                                 || f.set_len(target_len),
                             )
                         })?;
@@ -615,6 +631,34 @@ pub struct UnixPlatformFs {
     pool: Arc<HandlePool>,
 }
 
+/// Returns `true` when `sync_dir` failed solely because the underlying filesystem does not
+/// support directory synchronization (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`, `ENOTTY`), never
+/// masking real I/O failures such as `EIO` or `ENOSPC`.
+fn sync_dir_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    let errno = err.raw_os_error().unwrap_or(0);
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            errno,
+            22 /* EINVAL */ | MACOS_ENOTTY | MACOS_ENOTSUP | MACOS_EOPNOTSUPP
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        matches!(
+            errno,
+            22 /* EINVAL */ | 25 /* ENOTTY */ | 95 /* EOPNOTSUPP / ENOTSUP */
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        matches!(errno, 22 /* EINVAL */ | 25 /* ENOTTY */)
+    }
+}
+
 impl UnixPlatformFs {
     pub fn open(root: impl AsRef<Path>, create: bool) -> io::Result<Self> {
         Self::open_with_pool_cap(root, create, DEFAULT_HANDLE_POOL_CAP)
@@ -659,13 +703,20 @@ impl UnixPlatformFs {
     /// Flushes directory metadata to non-volatile storage so newly created or unlinked
     /// segment/manifest directory entries survive sudden power loss.
     pub fn sync_dir(&self) -> io::Result<()> {
-        #[cfg(target_os = "macos")]
-        {
-            macos_sync_file_durable(&self.dir_file)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            retry_eintr(|| self.dir_file.sync_all())
+        let res = {
+            #[cfg(target_os = "macos")]
+            {
+                macos_sync_file_durable(&self.dir_file)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                retry_eintr(|| self.dir_file.sync_all())
+            }
+        };
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if sync_dir_unsupported(&e) => Ok(()),
+            Err(e) => Err(e),
         }
     }
     fn remove_file_raw(&self, rel_name: &str) -> io::Result<bool> {
@@ -737,8 +788,8 @@ impl PlatformFs for UnixPlatformFs {
         Ok(())
     }
 
-    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<()> {
-        self.remove_file_raw(rel_name).map(|_| ())
+    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<bool> {
+        self.remove_file_raw(rel_name)
     }
 
     fn sync_dir(&self) -> io::Result<()> {

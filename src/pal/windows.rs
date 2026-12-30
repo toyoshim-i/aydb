@@ -20,7 +20,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use super::path::{normalize_db_root_path, validate_flat_file_name};
-use super::{OpenHint, PlatformFile, PlatformFs, PreallocStrategy};
+use super::{DB_LOCK_FILE_NAME, OpenHint, PlatformFile, PlatformFs, PreallocStrategy};
 
 type WinHandle = *mut core::ffi::c_void;
 type WinBool = i32;
@@ -50,6 +50,7 @@ const ERROR_INVALID_FUNCTION: WinDword = 1;
 const ERROR_ACCESS_DENIED: WinDword = 5;
 const ERROR_SHARING_VIOLATION: WinDword = 32;
 const ERROR_NOT_SUPPORTED: WinDword = 50;
+const ERROR_INVALID_PARAMETER: WinDword = 87;
 
 /// Number of retries after a first `ERROR_SHARING_VIOLATION` on open.
 const SHARING_VIOLATION_RETRIES: u32 = 10;
@@ -63,6 +64,10 @@ fn sharing_violation_backoff(retry: u32) -> Option<std::time::Duration> {
 const ERROR_HANDLE_EOF: WinDword = 38;
 const ERROR_ALREADY_EXISTS: WinDword = 183;
 const ERROR_IO_PENDING: WinDword = 997;
+
+/// Maximum per-syscall transfer size for `ReadFile`/`WriteFile` (32 MiB, page-aligned and well
+/// below the Windows `IoAllocateMdl` limit of `4 GiB - PAGE_SIZE`).
+const MAX_WIN_IO_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
 /// Instructs the Windows I/O Manager not to signal the file handle object on synchronous
 /// or queued completion, avoiding extra kernel dispatcher work on every cached read/write.
@@ -469,7 +474,7 @@ impl PlatformFile for WinPlatformFile {
         if buf.is_empty() {
             return Ok(0);
         }
-        let chunk_len = buf.len().min(u32::MAX as usize) as WinDword;
+        let chunk_len = buf.len().min(MAX_WIN_IO_CHUNK_BYTES) as WinDword;
         let raw_handle = self.handle.raw();
         self.run_overlapped_io(offset, true, |overlapped| unsafe {
             ReadFile(
@@ -512,7 +517,7 @@ impl PlatformFile for WinPlatformFile {
         let raw_handle = self.handle.raw();
         while !buf.is_empty() {
             validate_io_offset(offset)?;
-            let chunk_len = buf.len().min(u32::MAX as usize) as WinDword;
+            let chunk_len = buf.len().min(MAX_WIN_IO_CHUNK_BYTES) as WinDword;
             let written = self.run_overlapped_io(offset, false, |overlapped| unsafe {
                 WriteFile(
                     raw_handle,
@@ -598,6 +603,7 @@ impl PlatformFile for WinPlatformFile {
 pub struct WinPlatformFs {
     root: PathBuf,
     is_unc: bool,
+    _lock_file: Arc<WinPlatformFile>,
 }
 
 fn is_unc_extended_path(path: &Path) -> bool {
@@ -617,13 +623,38 @@ fn is_unc_extended_path(path: &Path) -> bool {
 }
 
 impl WinPlatformFs {
-    /// Opens or initializes a database directory at `root`, normalizing the path with `\\?\`.
+    /// Opens or initializes a database directory at `root`, normalizing the path with `\\?\` and
+    /// acquiring an exclusive directory-wide lock handle on `db.lock`.
     pub fn open(root: impl AsRef<Path>, create: bool) -> io::Result<Self> {
         let normalized = normalize_db_root_path(root.as_ref(), create)?;
         let is_unc = is_unc_extended_path(&normalized);
+        let lock_path = normalized.join(DB_LOCK_FILE_NAME);
+        let wide_lock: Vec<u16> = lock_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Match Unix `flock(LOCK_EX | LOCK_NB)`: fail fast on contention without retrying.
+        let raw_lock = unsafe {
+            CreateFileW(
+                wide_lock.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_NONE,
+                ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        let Some(lock_handle) = OwnedHandle::from_raw(raw_lock) else {
+            return Err(io::Error::last_os_error());
+        };
         Ok(Self {
             root: normalized,
             is_unc,
+            _lock_file: Arc::new(WinPlatformFile {
+                handle: lock_handle,
+            }),
         })
     }
 
@@ -654,7 +685,10 @@ impl WinPlatformFs {
             let err = unsafe { GetLastError() };
             if matches!(
                 err,
-                ERROR_ACCESS_DENIED | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED
+                ERROR_ACCESS_DENIED
+                    | ERROR_INVALID_FUNCTION
+                    | ERROR_NOT_SUPPORTED
+                    | ERROR_INVALID_PARAMETER
             ) {
                 return Ok(());
             }
@@ -667,7 +701,10 @@ impl WinPlatformFs {
         let err = unsafe { GetLastError() };
         if matches!(
             err,
-            ERROR_ACCESS_DENIED | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED
+            ERROR_ACCESS_DENIED
+                | ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
         ) {
             Ok(())
         } else {
@@ -719,8 +756,8 @@ impl PlatformFs for WinPlatformFs {
         Ok(())
     }
 
-    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<()> {
-        self.remove_file_raw(rel_name).map(|_| ())
+    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<bool> {
+        self.remove_file_raw(rel_name)
     }
 
     fn sync_dir(&self) -> io::Result<()> {
@@ -921,5 +958,15 @@ mod tests {
         assert_eq!(&check, b"teardown");
         file.read_exact_at(&mut check, 16).unwrap();
         assert_eq!(&check, b"teardown");
+    }
+
+    #[test]
+    fn windows_dir_lock_rejects_second_concurrent_open() {
+        let dir = crate::util::test_util::TempTestDir::new("win_dir_lock");
+        let fs1 = WinPlatformFs::open(&dir.path, true).unwrap();
+        let err = WinPlatformFs::open(&dir.path, false).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        drop(fs1);
+        let _fs2 = WinPlatformFs::open(&dir.path, false).unwrap();
     }
 }

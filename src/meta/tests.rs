@@ -1417,8 +1417,8 @@ fn try_process_pending_deletes_batches_into_single_sync_dir() {
         fn remove_file_unsynced(
             &self,
             _rel_name: &str,
-            default: &mut dyn FnMut() -> io::Result<()>,
-        ) -> io::Result<()> {
+            default: &mut dyn FnMut() -> io::Result<bool>,
+        ) -> io::Result<bool> {
             self.unsynced_deletes.fetch_add(1, Ordering::Relaxed);
             default()
         }
@@ -1641,6 +1641,7 @@ fn open_recovers_concurrently_populated_boot_meta_after_initial_not_found() {
         })
         .unwrap();
     }
+    drop(os_fs);
 
     let racing_fs = Arc::new(crate::pal::test_fs::HookedFs::new(
         OsFs::open(&tmp.path, true).unwrap(),
@@ -1702,4 +1703,180 @@ fn all_zero_boot_meta_initializes_without_dropping_handle() {
     assert_eq!(mgr.state().generation, 1);
     assert_eq!(fs.hooks().boot_meta_opens.load(Ordering::Relaxed), 1);
     assert_eq!(fs.hooks().sync_dir_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn standby_referenced_segment_retained_for_one_generation_and_regressed_epochs_reported() {
+    let tmp = TempTestDir::new("standby_seg_retain");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).unwrap());
+    let seg_name = format_idx_file_name(10);
+
+    let mut mgr = BootMetaManager::open_or_recover(Arc::clone(&fs)).unwrap();
+    mgr.commit_update(|s| {
+        let _ = fs
+            .open_file(&seg_name, true, true, OpenHint::ImmutableRandom)
+            .unwrap();
+        s.idx_segments.push(IdxSegmentMeta {
+            seq_id: 10,
+            file_len: 4096,
+            level: 1,
+            record_count: 1,
+        });
+        s.sync_wal_epoch = 3;
+        s.buf_wal_epoch = 4;
+    })
+    .unwrap();
+
+    // Gen 3 drops `seg_name` from the active catalog, but standby Gen 2 still references it.
+    mgr.commit_update(|s| {
+        s.idx_segments.clear();
+        s.queue_pending_delete(seg_name.clone());
+        s.sync_wal_epoch = 5;
+        s.buf_wal_epoch = 6;
+    })
+    .unwrap();
+    assert!(fs.list_files().unwrap().contains(&seg_name));
+
+    // Gen 4 overwrites standby Gen 2 so `seg_name` is now unlinked.
+    mgr.commit_update(|s| {
+        s.checkpoint_lsn = 99;
+    })
+    .unwrap();
+    assert!(!fs.list_files().unwrap().contains(&seg_name));
+
+    // Falling back from a corrupt primary external manifest must report the primary's epochs.
+    mgr.commit_update(|s| {
+        for i in 0..200 {
+            let seq_id = s.allocate_seq_id();
+            s.idx_segments.push(IdxSegmentMeta {
+                seq_id,
+                file_len: 4096 * (i + 1),
+                level: 1,
+                record_count: 1,
+            });
+        }
+        s.sync_wal_epoch = 11;
+        s.buf_wal_epoch = 12;
+    })
+    .unwrap();
+    let bad_mf = format_manifest_file_name(mgr.state().active_manifest_seq_id.unwrap());
+    drop(mgr);
+    std::fs::write(tmp.path.join(&bad_mf), b"corrupt manifest").unwrap();
+    let recovered = BootMetaManager::open_or_recover(Arc::clone(&fs)).unwrap();
+    assert_eq!(recovered.regressed_from_epochs(), Some((11, 12)));
+    assert_eq!(recovered.state().sync_wal_epoch, 5);
+    assert_eq!(recovered.state().buf_wal_epoch, 6);
+}
+
+#[test]
+fn try_process_pending_deletes_skips_sync_dir_for_already_missing_file() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountSyncHooks {
+        sync_dir_calls: AtomicUsize,
+    }
+    impl crate::pal::test_fs::FsHooks for CountSyncHooks {
+        fn sync_dir(&self, default: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+            self.sync_dir_calls.fetch_add(1, Ordering::Relaxed);
+            default()
+        }
+    }
+
+    let tmp = TempTestDir::new("meta_not_found_no_sync_dir");
+    let fs = Arc::new(crate::pal::test_fs::HookedFs::new(
+        OsFs::open(&tmp.path, true).unwrap(),
+        CountSyncHooks {
+            sync_dir_calls: AtomicUsize::new(0),
+        },
+    ));
+    let mut mgr = BootMetaManager::open_or_recover(Arc::clone(&fs)).unwrap();
+    let missing = format_idx_file_name(999);
+    mgr.commit_update(|s| s.queue_pending_delete(missing.clone()))
+        .unwrap();
+    assert!(mgr.state().pending_delete_files.is_empty());
+    assert_eq!(fs.hooks().sync_dir_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn standby_external_manifest_segments_survive_reopen_until_standby_slot_overwritten() {
+    let tmp = TempTestDir::new("standby_ext_retain_reopen");
+    let fs = Arc::new(OsFs::open(&tmp.path, true).expect("open OsFs"));
+    let retired_seg_name = format_idx_file_name(1);
+
+    let active_mf_gen3;
+    {
+        let mut mgr = BootMetaManager::open_or_recover(Arc::clone(&fs)).expect("open fresh");
+        let _ = fs
+            .open_file(&retired_seg_name, true, true, OpenHint::ImmutableRandom)
+            .expect("create idx 1");
+        // Gen 2: 200 segments force `SlotPayload::External` into Slot B, referencing `idx 1`.
+        mgr.commit_update(|s| {
+            for seq_id in 1..=200u64 {
+                s.idx_segments.push(IdxSegmentMeta {
+                    seq_id,
+                    file_len: 4096,
+                    level: 1,
+                    record_count: 1,
+                });
+            }
+            s.next_seq_id = 300;
+        })
+        .expect("commit gen 2 external");
+        assert!(mgr.state().active_manifest_seq_id.is_some());
+
+        // Gen 3: retire `idx 1` into `pending_delete_files` while keeping external manifest.
+        mgr.commit_update(|s| {
+            s.idx_segments.retain(|seg| seg.seq_id != 1);
+            s.queue_pending_delete(retired_seg_name.clone());
+        })
+        .expect("commit gen 3 external");
+        active_mf_gen3 = format_manifest_file_name(mgr.state().active_manifest_seq_id.unwrap());
+        assert!(
+            fs.list_files().unwrap().contains(&retired_seg_name),
+            "retired segment must remain while standby Gen 2 still references it"
+        );
+    }
+
+    // Reopen while standby Slot B is still an External manifest referencing `idx 1`:
+    // startup GC and explicit `try_process_pending_deletes()` must NOT delete `idx 1`.
+    {
+        let mut mgr = BootMetaManager::open_or_recover(Arc::clone(&fs)).expect("reopen");
+        assert!(
+            fs.list_files().unwrap().contains(&retired_seg_name),
+            "reopen must not delete segment referenced by standby external manifest"
+        );
+        mgr.try_process_pending_deletes();
+        assert!(
+            fs.list_files().unwrap().contains(&retired_seg_name),
+            "try_process_pending_deletes must defer while standby external refs are unknown"
+        );
+    }
+
+    // Simulate a subsequent crash corrupting Gen 3's external manifest: fallback to standby Gen 2
+    // must still find `idx 1` intact on disk!
+    let backup_mf = std::fs::read(tmp.path.join(&active_mf_gen3)).unwrap();
+    std::fs::write(tmp.path.join(&active_mf_gen3), b"corrupt gen3 manifest").unwrap();
+    {
+        let recovered = BootMetaManager::open_or_recover(Arc::clone(&fs)).expect("fallback gen 2");
+        assert_eq!(recovered.state().generation, 2);
+        assert!(recovered.state().idx_segments.iter().any(|s| s.seq_id == 1));
+        assert!(fs.list_files().unwrap().contains(&retired_seg_name));
+    }
+
+    // Restore Gen 3's external manifest, reopen, and commit Gen 4 (which overwrites standby Gen 2):
+    // now `idx 1` is no longer referenced by either slot and MUST be unlinked cleanly.
+    std::fs::write(tmp.path.join(&active_mf_gen3), backup_mf).unwrap();
+    {
+        let mut mgr = BootMetaManager::open_or_recover(Arc::clone(&fs)).expect("reopen gen 3");
+        assert_eq!(mgr.state().generation, 3);
+        assert!(fs.list_files().unwrap().contains(&retired_seg_name));
+        mgr.commit_update(|s| {
+            s.checkpoint_lsn = 999;
+        })
+        .expect("commit gen 4 overwrites standby");
+        assert!(
+            !fs.list_files().unwrap().contains(&retired_seg_name),
+            "once standby slot is overwritten, pending delete must execute"
+        );
+    }
 }

@@ -115,9 +115,11 @@ pub trait PlatformFs: Send + Sync + 'static {
     fn remove_file(&self, rel_name: &str) -> io::Result<()>;
 
     /// Deletes a file without syncing the parent directory immediately.
-    /// Callers batching multiple deletions should call [`Self::sync_dir`] once afterward.
-    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<()> {
-        self.remove_file(rel_name)
+    /// Returns `Ok(true)` if the file existed and was unlinked, or `Ok(false)` if it was already
+    /// missing (`NotFound`). Callers batching multiple deletions should call [`Self::sync_dir`]
+    /// once afterward when any deletion returned `Ok(true)`.
+    fn remove_file_unsynced(&self, rel_name: &str) -> io::Result<bool> {
+        self.remove_file(rel_name).map(|()| true)
     }
 
     /// Flushes parent directory metadata after batched file creations or deletions.
